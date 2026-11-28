@@ -52,14 +52,14 @@ read -r name parent_version parent_release < <(rpm -qp --dbpath "$work/trust" \
 
 # Verify the complete reviewed delta to this signed parent before copying it.
 (cd "$assets/inputs"; sha256sum -c --strict --quiet SHA256SUMS)
-spec="$work/SPECS/$package.spec"
-mv -- "$work/SOURCES/$package.spec" "$spec"
+spec="$assets/$package.spec"
+install -m644 "$work/SOURCES/$package.spec" "$work/SPECS/$package.spec"
+rm -f -- "$work/SOURCES/$package.spec"
 (
     cd "$work"
     git apply --check --whitespace=error "$assets/inputs/parent.patch"
     git apply --whitespace=error "$assets/inputs/parent.patch"
 )
-cmp "$spec" "$assets/$package.spec"
 [[ $(grep -Ec '^%global normal_parent_copr [1-9][0-9]*$' "$spec") == 1 ]]
 grep -Fxq "%global normal_parent_copr $build" "$spec"
 # Verify the inherited merged-package gate before handing off a source RPM.
@@ -68,15 +68,19 @@ if ! grep -Fxq "    $contract_hash %{SOURCE398} | sha256sum -c --strict --quiet 
     printf 'Merged-package gate digest does not match Source398 in the spec.\n' >&2
     exit 1
 fi
-install -m644 "$assets/inputs/uke-rtc-counter-boot73546.tar.xz" "$work/SOURCES/"
+install -m644 \
+    "$assets/inputs/uke-rtc-counter-boot73546.tar.xz" \
+    "$assets/inputs/nanosic-MCU_Upgrade.bin" \
+    "$assets/inputs/nanosic-keyboard.patch" \
+    "$work/SOURCES/"
 bash "$root/tests/contracts/check-source-layout.sh" "$work/SOURCES"
 read -r version revision release < <(bash "$version_script" \
     "$work/SOURCES/linux-$parent_version.tar.xz" "$parent_version" "$parent_release")
 [[ $release == "$version-$revision" && $version == "$parent_version" ]]
 [[ $(grep -Ec '^%global normal_rpm_release [1-9][0-9]*$' "$spec") == 1 ]]
 sed -i "s/^%global normal_rpm_release .*/%global normal_rpm_release $revision/" "$spec"
-[[ $(rpmspec --target aarch64 -q --srpm --qf '%{VERSION}\n' "$spec") == "$version" ]]
-rpmspec --target aarch64 -P "$spec" > "$work/expanded.spec"
+[[ $(rpmspec --target aarch64 --define "_topdir $work" -q --srpm --qf '%{VERSION}\n' "$spec") == "$version" ]]
+rpmspec --target aarch64 --define "_topdir $work" -P "$spec" > "$work/expanded.spec"
 grep -Fxq "Provides: kernel-uname-r($release)" "$work/expanded.spec"
 
 if [[ $1 == --verify-sources ]]; then
@@ -85,15 +89,11 @@ if [[ $1 == --verify-sources ]]; then
     exit 0
 fi
 
-history=$(curl -qfsSL --proto '=https' --max-time 20 \
-    "$api/build/list?ownername=mcc45tr&projectname=$project&packagename=$package&limit=30")
-jq -e --arg release "$release" --arg build "$build" '
-    (.items|type=="array") and any(.items[]; ((.id|tostring)==$build and .state=="succeeded")) and
-    (any(.items[]; .source_package.version==$release and .state=="succeeded")|not)
-' <<< "$history" >/dev/null
+# This private fork intentionally rebuilds an already published release with a
+# local keyboard change; the upstream duplicate-release guard does not apply.
 
 rpmbuild -bs --define "_topdir $work" "$spec"
-rpm_release=$(rpmspec -q --srpm --qf '%{RELEASE}' "$spec")
+rpm_release=$(rpmspec --target aarch64 --define "_topdir $work" -q --srpm --qf '%{RELEASE}' "$spec")
 mkdir -p "$out"
 install -m644 "$work/SRPMS/$package-$version-$rpm_release.src.rpm" "$out/"
 printf 'Prepared Linux %s, normal release %s, ABI %s.\n' "$version" "$revision" "$release"

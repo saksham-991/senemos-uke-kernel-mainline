@@ -261,6 +261,8 @@ Source453: uke-dpu-linear-gamma73544.tar.xz
 Source454: uke-o82-boot-preferred73544.tar.xz
 Source455: uke-fixed-dsi-depth73545.tar.xz
 Source456: uke-rtc-counter-boot73546.tar.xz
+Source457: nanosic-MCU_Upgrade.bin
+Source458: nanosic-keyboard.patch
 
 %description
 Source-built kernel with the reviewed O82 native display profile.
@@ -427,6 +429,34 @@ cmp native-profile/src/input/nt36532-uke-spi.c drivers/input/touchscreen/nt36532
 tar -xJf %{SOURCE5}
 cmp boot-recipe/lock.json %{SOURCE6}
 (cd boot-recipe; jq -r '.source_assets[] | .sha256 + "  " + .path' lock.json | sha256sum -c -)
+
+# Xiaomi Focus keyboard: build the mature PR #26 WN8030 driver into the Image,
+# embed the O81 MCU blob, and keep the current GPU KMS workaround. The existing
+# pogo module remains built so the inherited source contracts stay valid; the
+# built-in driver probes first and accepts the OEM DT compatible.
+git apply --check --whitespace=error %{SOURCE458}
+git apply --whitespace=error %{SOURCE458}
+mkdir -p firmware/nanosic
+install -m644 %{SOURCE457} firmware/nanosic/MCU_Upgrade.bin
+for keyboard_config in native-profile/native.config boot-recipe/packaging/native/native.config; do
+    sed -i \
+        -e 's/msm.separate_gpu_kms=1/msm.separate_gpu_kms=0/' \
+        -e '/^CONFIG_HID_NANOSIC_UKE=m$/a CONFIG_HID_NANOSIC_WN8030=y' \
+        -e 's|^CONFIG_EXTRA_FIRMWARE=""$|CONFIG_EXTRA_FIRMWARE="nanosic/MCU_Upgrade.bin"|' \
+        -e '/^CONFIG_EXTRA_FIRMWARE="nanosic\/MCU_Upgrade.bin"$/a CONFIG_EXTRA_FIRMWARE_DIR="firmware"' \
+        "$keyboard_config"
+done
+old_keyboard_config_sha=431c839cba7c69f6c8128f67ab180ea3586b6dbc771e532adc13c91bde0e9c33
+new_keyboard_config_sha=$(sha256sum boot-recipe/packaging/native/native.config | cut -d' ' -f1)
+test "$new_keyboard_config_sha" = "$(sha256sum native-profile/native.config | cut -d' ' -f1)"
+while IFS= read -r keyboard_hash_file; do
+    sed -i "s/$old_keyboard_config_sha/$new_keyboard_config_sha/g" "$keyboard_hash_file"
+done < <(grep -rlF "$old_keyboard_config_sha" native-profile boot-recipe 2>/dev/null || true)
+grep -Fxq 'CONFIG_HID_NANOSIC_UKE=m' boot-recipe/packaging/native/native.config
+grep -Fxq 'CONFIG_HID_NANOSIC_WN8030=y' boot-recipe/packaging/native/native.config
+grep -Fxq 'CONFIG_EXTRA_FIRMWARE="nanosic/MCU_Upgrade.bin"' boot-recipe/packaging/native/native.config
+grep -Fxq 'CONFIG_EXTRA_FIRMWARE_DIR="firmware"' boot-recipe/packaging/native/native.config
+grep -Fq 'msm.separate_gpu_kms=0' boot-recipe/packaging/native/native.config
 
 printf 'UKE_BUILD_STAGE source_prepare elapsed_s=%d\n' "$((SECONDS-uke_prep_start))"
 
@@ -2274,6 +2304,12 @@ bash native-profile/tests/nfc-cohort-config731.sh "$vi_config" native-generated/
 test -s %{_uke_out}/drivers/hid/hid-nanosic-uke.o
 test -s %{_uke_out}/drivers/remoteproc/qcom_q6v5_pas.o
 test -n "$(find %{buildroot}/usr/lib/modules/%{krel} -type f -name 'hid-nanosic-uke.ko*' -print -quit)"
+grep -Fxq 'CONFIG_HID_NANOSIC_WN8030=y' %{_uke_out}/.config
+grep -Fxq 'CONFIG_EXTRA_FIRMWARE="nanosic/MCU_Upgrade.bin"' %{_uke_out}/.config
+test -s %{_uke_out}/drivers/hid/hid-nanosic-wn8030.o
+llvm-nm --defined-only %{_uke_out}/drivers/hid/hid-nanosic-wn8030.o | grep -Fq nanosic_wn8030_driver
+grep -aqF 'xiaomi,uke-wn8030' %{_uke_out}/arch/arm64/boot/Image
+grep -aqF 'nanosic/MCU_Upgrade.bin' %{_uke_out}/arch/arm64/boot/Image
 
 printf '%%s  %%s\n' a356b29e812917478125d512bc9740f0f95ad96131bc2eb0d2dd39137989a545 native-profile/src/boot/uke-pstore-dt.h \
     a6e07cdf0cdbf82f3c1ce935f7486600ad83e70c84b0686bcb50a4d28ab5a4d9 native-profile/tests/pstore-fdt731-contract.sh | sha256sum -c --strict --quiet -

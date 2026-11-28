@@ -1,0 +1,54 @@
+name: Build 7.3.5-47 Focus keyboard kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: fedora:45
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          dnf -y install rpm-build rpmdevtools dnf-plugins-core git curl tar xz gzip jq gnupg2 \
+            bash bc bison flex clang llvm lld make gcc gcc-c++ perl compiler-rt \
+            libasan libubsan elfutils-libelf-devel openssl-devel openssl ncurses-devel \
+            pkgconfig(libsystemd) alsa-topology-utils alsa-lib-devel alsa-utils dt-schema \
+            rsync zstd kmod dtc libfdt-devel python3 dracut systemd systemd-udev util-linux \
+            coreutils grep sed findutils binutils ripgrep cpio f2fs-tools nodejs
+          rpmdev-setuptree
+
+      - name: Build source RPM from signed 7.3.5-46 parent
+        run: |
+          set -Eeuo pipefail
+          mkdir -p out
+          bash packaging/rpm/kernel/build-srpm.sh "$PWD/out/srpm"
+
+      - name: Build binary RPMs
+        run: |
+          set -Eeuo pipefail
+          srpm=$(find "$PWD/out/srpm" -name '*.src.rpm' | head -1)
+          dnf -y builddep "$srpm"
+          rpm -i "$srpm"
+          spec=$(find "$HOME/rpmbuild/SPECS" -name 'senemos-uke-linux-kernel-mainline.spec' | head -1)
+          rpmbuild -ba "$spec"
+          mkdir -p out/rpms
+          find "$HOME/rpmbuild/RPMS" -type f -name '*.rpm' -exec cp -a {} out/rpms/ \;
+          find "$HOME/rpmbuild/SRPMS" -type f -name '*.rpm' -exec cp -a {} out/rpms/ \;
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: senemos-73547-keyboard-aarch64
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

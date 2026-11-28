@@ -1,0 +1,3249 @@
+diff --git a/arch/arm64/kernel/uke-cdsp-pogo.h b/arch/arm64/kernel/uke-cdsp-pogo.h
+index 1151815..9a993f7 100644
+--- a/arch/arm64/kernel/uke-cdsp-pogo.h
++++ b/arch/arm64/kernel/uke-cdsp-pogo.h
+@@ -146,7 +146,7 @@ static int UKE_INIT uke_pogo(void *fdt)
+ 	static const char *const supplies[] = { "vdd-supply", "dvdd-supply" };
+ 	static const unsigned int voltage[] = { 3300000, 1800000 };
+ 	static const char *const resources[] = { "ldob22", "ldob23" };
+-	fdt32_t route[8], irq[6], reset[3], wake[3];
++	fdt32_t route[8], irq[6], reset[3], wake[3], status[3];
+ 	unsigned int tlmm, gpi, expected[12], i;
+ 	const fdt32_t *value;
+ 	int node, bus, bytes, ret, rail;
+@@ -204,6 +204,9 @@ static int UKE_INIT uke_pogo(void *fdt)
+ 	reset[1] = cpu_to_fdt32(127);
+ 	wake[1] = cpu_to_fdt32(98);
+ 	wake[2] = 0;
++	status[0] = cpu_to_fdt32(tlmm);
++	status[1] = cpu_to_fdt32(128);
++	status[2] = 0;
+ 	ret = fdt_setprop_string(fdt, node, "compatible", "xiaomi,uke-wn8030");
+ 	if (ret)
+ 		return ret;
+@@ -217,6 +220,12 @@ static int UKE_INIT uke_pogo(void *fdt)
+ 	if (ret)
+ 		return ret;
+ 	ret = fdt_setprop(fdt, node, "wake-gpios", wake, sizeof(wake));
++	if (ret)
++		return ret;
++	ret = fdt_setprop(fdt, node, "status-gpios", status, sizeof(status));
++	if (ret)
++		return ret;
++	ret = fdt_setprop(fdt, node, "sleep-gpios", wake, sizeof(wake));
+ 	if (ret)
+ 		return ret;
+ 	ret = fdt_setprop_string(fdt, node, "firmware-name", "qcom/uke/nanosic/MCU_Upgrade.bin");
+diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
+index edcbc29..a2770ae 100644
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -1552,3 +1552,11 @@ config HID_NANOSIC_UKE
+       attachment, LED and sleep support. Requires the exact local Uke MCU
+       image. Authentication tokens require a trusted userspace provider.
+       Physical accessory compatibility remains under qualification.
++
++config HID_NANOSIC_WN8030
++	tristate "Nanosic WN8030 keyboard MCU"
++	depends on OF && PM && HIDRAW && I2C && GPIOLIB && LEDS_CLASS
++	select REGMAP_I2C
++	help
++	  Say Y here if you want to enable support for the Nanosic WN8030 MCU
++	  used as keyboard controller in devices such as Xiaomi Focus Keyboard.
+diff --git a/drivers/hid/Makefile b/drivers/hid/Makefile
+index 6f8b405..106e475 100644
+--- a/drivers/hid/Makefile
++++ b/drivers/hid/Makefile
+@@ -186,3 +186,4 @@ obj-$(CONFIG_SURFACE_HID_CORE)  += surface-hid/
+ obj-$(CONFIG_INTEL_THC_HID)     += intel-thc-hid/
+ 
+ obj-$(CONFIG_HID_NANOSIC_UKE) += hid-nanosic-uke.o
++obj-$(CONFIG_HID_NANOSIC_WN8030) += hid-nanosic-wn8030.o
+diff --git a/drivers/hid/hid-nanosic-wn8030.c b/drivers/hid/hid-nanosic-wn8030.c
+new file mode 100644
+index 0000000..3228661
+--- /dev/null
++++ b/drivers/hid/hid-nanosic-wn8030.c
+@@ -0,0 +1,2169 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * HID driver for Nanosic WN8030 keyboard MCU
++ *
++ * Copyright (c) 2025 map220v <map220v300@gmail.com>
++ */
++
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/hid.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/leds.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/poll.h>
++#include <linux/random.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++#include <uapi/linux/nanosic_hinge.h>
++
++#define WN8030_HEADER_ADDR 0x7FC0
++#define WN8030_CODE_ADDR 0x8000
++
++#define XM_WN8030_I2C_READ (68)
++#define XM_WN8030_I2C_WRITE (66)
++
++/* Register byte of the bootloader commands */
++#define WN8030_BL_REG 0x5c
++
++/*
++ * Answer the MCU MiAuth handshake.  Off by default: the token comes from an
++ * Android AIDL HAL, so on Linux there is nothing to answer with, and a partial
++ * or zero answer makes the MCU stop scanning keys a few minutes later.
++ */
++static bool mi_auth;
++module_param(mi_auth, bool, 0444);
++MODULE_PARM_DESC(mi_auth,
++		 "Answer the MCU MiAuth handshake; needs a token provider (default: off)");
++
++/**
++ * struct nanosic_wn8030_variant - per-device integration of the WN8030
++ * @kbd_rdesc: report descriptor of the keyboard HID device
++ * @kbd_rsize: size of @kbd_rdesc
++ * @tp_rdesc: report descriptor of the touchpad HID device
++ * @tp_rsize: size of @tp_rdesc
++ * @cmd_reg: register byte that prefixes runtime commands
++ * @consumer_len: length of a consumer control report (0x06)
++ * @touchpad_len: length of a touchpad report (0x19)
++ * @caps_led_mask: LED output report bits that light the Caps Lock LED
++ * @packed_reports: a read frame carries several reports back to back
++ * @reset_ms: reset pulse after power-up, 0 to leave reset released
++ * @boot_ms: wait for the bootrom after reset release
++ * @wake_ms: wait after the sleep pin is released
++ * @bl_write_ms: wait after every bootloader write
++ */
++struct nanosic_wn8030_variant {
++	const u8 *kbd_rdesc;
++	unsigned int kbd_rsize;
++	const u8 *tp_rdesc;
++	unsigned int tp_rsize;
++	u8 cmd_reg;
++	u8 consumer_len;
++	u8 touchpad_len;
++	u8 caps_led_mask;
++	bool packed_reports;
++	unsigned int reset_ms;
++	unsigned int boot_ms;
++	unsigned int wake_ms;
++	unsigned int bl_write_ms;
++};
++
++static const char * const nanosic_wn8030_supply_names[] = {
++	"vddio",	/* I/O power supply (1.8V) */
++	"dvdd",		/* Digital power supply (3.3V) */
++};
++
++struct nanosic_wn8030 {
++	struct device *dev;
++	const struct nanosic_wn8030_variant *variant;
++	struct i2c_client *client;
++	struct hid_device *hid_keyboard;
++	struct hid_device *hid_touchpad;
++
++	struct gpio_desc *status_gpio;
++	struct gpio_desc *sleep_gpio;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(nanosic_wn8030_supply_names)];
++
++	struct regmap *regmap;
++	struct mutex conn_mutex;
++	struct delayed_work wake_worker;
++	struct work_struct input_state_work;
++	struct input_handler hall_handler;
++	struct input_handle hall_handle;
++
++	bool suspended;
++	bool keyboard_attached;
++	bool userspace_angle_enabled;
++	bool input_enabled;
++	bool lid_closed;
++	bool tablet_mode;
++	bool capslock_enabled;
++	bool micmute_key_down;
++	struct led_classdev micmute_led;
++	struct led_classdev kbd_backlight_led;
++
++	/* Keyboard accelerometer and userspace angle policy. */
++	struct miscdevice hinge_misc;
++	/* Protects hinge_sample and hinge_sequence. */
++	spinlock_t hinge_lock;
++	wait_queue_head_t hinge_read_wq;
++	struct nanosic_hinge_sample hinge_sample;
++	u32 hinge_sequence;
++	bool hinge_open;
++
++	/* Authentication */
++	struct miscdevice auth_misc;
++	wait_queue_head_t auth_read_wq;
++	struct completion auth_token_ready;
++	bool auth_open;
++	bool auth_request_pending;
++	u8 auth_uid[16];
++	u8 auth_challenge[16];
++	u8 auth_token[16];
++};
++
++static const struct regmap_config nanosic_wn8030_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++};
++
++#pragma pack(push, 1)
++struct wn8030_bin_header {
++	u8 flag[7];
++	u16 chip_id;
++	u32 ro_data;
++	u32 rame_code; //??
++	u32 rame_code_size; //??
++	u32 code_entry;
++	u16 pid;
++	u16 vid;
++	u8 major_version;
++	u8 minor_version;
++	char version_string[17];
++	u32 ram_code_size;
++	u32 ram_code_checksum;
++	u32 unk;
++	u8 device_type;
++	u8 unk1[3];
++};
++#pragma pack(pop)
++
++#pragma pack(push, 1)
++struct wn8030_header_cmd {
++	u8 cmd; /* 0x06 */
++	u8 flag[7];
++	u16 chip_id;
++	u32 ram_code_source;
++	u32 ram_code_dest;
++	u32 ram_code_size;
++	u32 code_entry;
++	u16 pid;
++	u16 vid;
++	u8 major_version;
++	u8 minor_version;
++	u8 unk[17]; /* version_string? */
++	u32 image_size;
++	u32 ram_code_checksum;
++	u32 image_checksum;
++	u8 pad[3];
++	u8 header_checksum;
++};
++#pragma pack(pop)
++
++#pragma pack(push, 1)
++struct wn8030_send_cmd {
++	u8 cmd; /* 0x07 */
++	__be32 ram_dest;
++	__be32 size;
++	u8 data[503];
++};
++#pragma pack(pop)
++
++static u8 hid_keyboard_descriptor[] = {
++	0x05, 0x01,        // Usage Page (Generic Desktop Ctrls)
++	0x09, 0x06,        // Usage (Keyboard)
++	0xA1, 0x01,        // Collection (Application)
++	0x85, 0x05,        //   Report ID (5)
++	0x05, 0x07,        //   Usage Page (Kbrd/Keypad)
++	0x19, 0xE0,        //   Usage Minimum (0xE0)
++	0x29, 0xE7,        //   Usage Maximum (0xE7)
++	0x15, 0x00,        //   Logical Minimum (0)
++	0x25, 0x01,        //   Logical Maximum (1)
++	0x75, 0x01,        //   Report Size (1)
++	0x95, 0x08,        //   Report Count (8)
++	0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x81, 0x03,        //   Input (Const,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x95, 0x05,        //   Report Count (5)
++	0x05, 0x08,        //   Usage Page (LEDs)
++	0x19, 0x02,        //   Usage Minimum (Caps Lock)
++	0x29, 0x02,        //   Usage Maximum (Caps Lock)
++	0x91, 0x02,        //   Output (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
++	0x95, 0x01,        //   Report Count (1)
++	0x75, 0x03,        //   Report Size (3)
++	0x91, 0x01,        //   Output (Const,Array,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
++	0x95, 0x06,        //   Report Count (6)
++	0x75, 0x08,        //   Report Size (8)
++	0x15, 0x00,        //   Logical Minimum (0)
++	0x26, 0xA4, 0x00,  //   Logical Maximum (164)
++	0x05, 0x07,        //   Usage Page (Kbrd/Keypad)
++	0x19, 0x00,        //   Usage Minimum (0x00)
++	0x2A, 0xA4, 0x00,  //   Usage Maximum (0xA4)
++	0x81, 0x00,        //   Input (Data,Array,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0xC0,              // End Collection
++
++	0x05, 0x0C,        // Usage Page (Consumer)
++	0x09, 0x01,        // Usage (Consumer Control)
++	0xA1, 0x01,        // Collection (Application)
++	0x85, 0x06,        //   Report ID (6)
++	0x19, 0x00,        //   Usage Minimum (Unassigned)
++	0x2A, 0xFF, 0x02,  //   Usage Maximum (0x02FF)
++	0x15, 0x00,        //   Logical Minimum (0)
++	0x26, 0xFF, 0x02,  //   Logical Maximum (767)
++	0x75, 0x10,        //   Report Size (16)
++	0x95, 0x01,        //   Report Count (1)
++	0x81, 0x00,        //   Input (Data,Array,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0xC0,              // End Collection
++};
++
++static u8 hid_touchpad_descriptor[] = {
++	0x05, 0x0D,        // Usage Page (Digitizer)
++	0x09, 0x05,        // Usage (Touch Pad)
++	0xA1, 0x01,        // Collection (Application)
++	0x85, 0x19,        //   Report ID (25)
++	0x15, 0x00,        //   Logical Minimum (0)
++	0x25, 0x01,        //   Logical Maximum (1)
++	0x35, 0x00,        //   Physical Minimum (0)
++	0x45, 0x01,        //   Physical Maximum (1)
++	0x75, 0x01,        //   Report Size (1)
++	0x95, 0x02,        //   Report Count (2)
++	0x05, 0x09,        //   Usage Page (Button)
++	0x09, 0x01,        //   Usage (0x01)
++	0x09, 0x02,        //   Usage (0x02)
++	0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x95, 0x06,        //   Report Count (6)
++	0x81, 0x01,        //   Input (Const,Array,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x05, 0x0D,        //   Usage Page (Digitizer)
++	0x09, 0x22,        //   Usage (Finger)
++	0xA1, 0x02,        //   Collection (Logical)
++	0x09, 0x42,        //     Usage (Tip Switch)
++	0x15, 0x00,        //     Logical Minimum (0)
++	0x25, 0x01,        //     Logical Maximum (1)
++	0x75, 0x01,        //     Report Size (1)
++	0x95, 0x01,        //     Report Count (1)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x32,        //     Usage (In Range)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x47,        //     Usage (0x47)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x95, 0x05,        //     Report Count (5)
++	0x81, 0x03,        //     Input (Const,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x75, 0x08,        //     Report Size (8)
++	0x09, 0x51,        //     Usage (0x51)
++	0x95, 0x01,        //     Report Count (1)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x05, 0x01,        //     Usage Page (Generic Desktop Ctrls)
++	0x15, 0x00,        //     Logical Minimum (0)
++	0x26, 0xE7, 0x0B,  //     Logical Maximum (3047)
++	0x75, 0x10,        //     Report Size (16)
++	0x55, 0x0D,        //     Unit Exponent (-3)
++	0x65, 0x13,        //     Unit (System: English Linear, Length: Centimeter)
++	0x09, 0x30,        //     Usage (X)
++	0x35, 0x00,        //     Physical Minimum (0)
++	0x46, 0x00, 0x00,  //     Physical Maximum (0)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x31,        //     Usage (Y)
++	0x26, 0xEF, 0x07,  //     Logical Maximum (2031)
++	0x46, 0x00, 0x00,  //     Physical Maximum (0)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0xC0,              //   End Collection
++	0xA1, 0x02,        //   Collection (Logical)
++	0x05, 0x0D,        //     Usage Page (Digitizer)
++	0x09, 0x42,        //     Usage (Tip Switch)
++	0x15, 0x00,        //     Logical Minimum (0)
++	0x25, 0x01,        //     Logical Maximum (1)
++	0x75, 0x01,        //     Report Size (1)
++	0x95, 0x01,        //     Report Count (1)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x32,        //     Usage (In Range)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x47,        //     Usage (0x47)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x95, 0x05,        //     Report Count (5)
++	0x81, 0x03,        //     Input (Const,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x75, 0x08,        //     Report Size (8)
++	0x09, 0x51,        //     Usage (0x51)
++	0x95, 0x01,        //     Report Count (1)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x05, 0x01,        //     Usage Page (Generic Desktop Ctrls)
++	0x15, 0x00,        //     Logical Minimum (0)
++	0x26, 0xE7, 0x0B,  //     Logical Maximum (3047)
++	0x75, 0x10,        //     Report Size (16)
++	0x55, 0x0D,        //     Unit Exponent (-3)
++	0x65, 0x13,        //     Unit (System: English Linear, Length: Centimeter)
++	0x09, 0x30,        //     Usage (X)
++	0x35, 0x00,        //     Physical Minimum (0)
++	0x46, 0x00, 0x00,  //     Physical Maximum (0)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x31,        //     Usage (Y)
++	0x26, 0xEF, 0x07,  //     Logical Maximum (2031)
++	0x46, 0x00, 0x00,  //     Physical Maximum (0)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0xC0,              //   End Collection
++	0xA1, 0x02,        //   Collection (Logical)
++	0x05, 0x0D,        //     Usage Page (Digitizer)
++	0x09, 0x42,        //     Usage (Tip Switch)
++	0x15, 0x00,        //     Logical Minimum (0)
++	0x25, 0x01,        //     Logical Maximum (1)
++	0x75, 0x01,        //     Report Size (1)
++	0x95, 0x01,        //     Report Count (1)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x32,        //     Usage (In Range)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x47,        //     Usage (0x47)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x95, 0x05,        //     Report Count (5)
++	0x81, 0x03,        //     Input (Const,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x75, 0x08,        //     Report Size (8)
++	0x09, 0x51,        //     Usage (0x51)
++	0x95, 0x01,        //     Report Count (1)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x05, 0x01,        //     Usage Page (Generic Desktop Ctrls)
++	0x15, 0x00,        //     Logical Minimum (0)
++	0x26, 0xE7, 0x0B,  //     Logical Maximum (3047)
++	0x75, 0x10,        //     Report Size (16)
++	0x55, 0x0D,        //     Unit Exponent (-3)
++	0x65, 0x13,        //     Unit (System: English Linear, Length: Centimeter)
++	0x09, 0x30,        //     Usage (X)
++	0x35, 0x00,        //     Physical Minimum (0)
++	0x46, 0x00, 0x00,  //     Physical Maximum (0)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x31,        //     Usage (Y)
++	0x26, 0xEF, 0x07,  //     Logical Maximum (2031)
++	0x46, 0x00, 0x00,  //     Physical Maximum (0)
++	0x81, 0x02,        //     Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0xC0,              //   End Collection
++	0x05, 0x0D,        //   Usage Page (Digitizer)
++	0x09, 0x54,        //   Usage (0x54)
++	0x95, 0x01,        //   Report Count (1)
++	0x75, 0x08,        //   Report Size (8)
++	0x15, 0x00,        //   Logical Minimum (0)
++	0x25, 0x08,        //   Logical Maximum (8)
++	0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
++	0x09, 0x55,        //   Usage (0x55)
++	0xB1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
++	0x06, 0x00, 0xFF,  //   Usage Page (Vendor Defined 0xFF00)
++	0x09, 0xC5,        //   Usage (0xC5)
++	0x15, 0x00,        //   Logical Minimum (0)
++	0x26, 0xFF, 0x00,  //   Logical Maximum (255)
++	0x75, 0x08,        //   Report Size (8)
++	0x96, 0x00, 0x01,  //   Report Count (256)
++	0xB1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
++	0xC0,              // End Collection
++};
++
++/* Keyboard, consumer control and mouse reports of the Pad 8 Pro cover. */
++static const u8 piano_keyboard_descriptor[] = {
++	0x05, 0x01,       /* Usage Page (Generic Desktop) */
++	0x09, 0x06,       /* Usage (Keyboard) */
++	0xA1, 0x01,       /* Collection (Application) */
++	0x85, 0x05,       /*   Report ID (5) */
++	0x05, 0x07,       /*   Usage Page (Keyboard/Keypad) */
++	0x19, 0xE0,       /*   Usage Minimum (0xE0) */
++	0x29, 0xE7,       /*   Usage Maximum (0xE7) */
++	0x15, 0x00,       /*   Logical Minimum (0) */
++	0x25, 0x01,       /*   Logical Maximum (1) */
++	0x75, 0x01,       /*   Report Size (1) */
++	0x95, 0x08,       /*   Report Count (8) */
++	0x81, 0x02,       /*   Input (Data,Var,Abs) */
++	0x81, 0x03,       /*   Input (Const,Var,Abs) */
++	0x95, 0x05,       /*   Report Count (5) */
++	0x05, 0x08,       /*   Usage Page (LEDs) */
++	0x19, 0x01,       /*   Usage Minimum (0x01) */
++	0x29, 0x05,       /*   Usage Maximum (0x05) */
++	0x91, 0x02,       /*   Output (Data,Var,Abs) */
++	0x95, 0x01,       /*   Report Count (1) */
++	0x75, 0x03,       /*   Report Size (3) */
++	0x91, 0x01,       /*   Output (Const,Array,Abs) */
++	0x95, 0x06,       /*   Report Count (6) */
++	0x75, 0x08,       /*   Report Size (8) */
++	0x15, 0x00,       /*   Logical Minimum (0) */
++	0x26, 0xA4, 0x00, /*   Logical Maximum (164) */
++	0x05, 0x07,       /*   Usage Page (Keyboard/Keypad) */
++	0x19, 0x00,       /*   Usage Minimum (0x00) */
++	0x2A, 0xA4, 0x00, /*   Usage Maximum (0xA4) */
++	0x81, 0x00,       /*   Input (Data,Array,Abs) */
++	0xC0,             /* End Collection */
++	0x05, 0x0C,       /* Usage Page (Consumer) */
++	0x09, 0x01,       /* Usage (Consumer Control) */
++	0xA1, 0x01,       /* Collection (Application) */
++	0x85, 0x06,       /*   Report ID (6) */
++	0x15, 0x00,       /*   Logical Minimum (0) */
++	0x26, 0x80, 0x03, /*   Logical Maximum (896) */
++	0x19, 0x00,       /*   Usage Minimum (0x00) */
++	0x2A, 0x80, 0x03, /*   Usage Maximum (0x380) */
++	0x75, 0x10,       /*   Report Size (16) */
++	0x95, 0x01,       /*   Report Count (1) */
++	0x81, 0x00,       /*   Input (Data,Array,Abs) */
++	0xC0,             /* End Collection */
++	0x05, 0x01,       /* Usage Page (Generic Desktop) */
++	0x09, 0x02,       /* Usage (Mouse) */
++	0xA1, 0x01,       /* Collection (Application) */
++	0x85, 0x02,       /*   Report ID (2) */
++	0x09, 0x01,       /*   Usage (Pointer) */
++	0xA1, 0x00,       /*   Collection (Physical) */
++	0x05, 0x09,       /*     Usage Page (Button) */
++	0x19, 0x01,       /*     Usage Minimum (0x01) */
++	0x29, 0x05,       /*     Usage Maximum (0x05) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x25, 0x01,       /*     Logical Maximum (1) */
++	0x95, 0x05,       /*     Report Count (5) */
++	0x75, 0x01,       /*     Report Size (1) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x75, 0x03,       /*     Report Size (3) */
++	0x81, 0x01,       /*     Input (Const,Array,Abs) */
++	0x05, 0x01,       /*     Usage Page (Generic Desktop) */
++	0x09, 0x30,       /*     Usage (X) */
++	0x09, 0x31,       /*     Usage (Y) */
++	0x09, 0x38,       /*     Usage (Wheel) */
++	0x16, 0x00, 0x80, /*     Logical Minimum (-32768) */
++	0x26, 0xFF, 0x7F, /*     Logical Maximum (32767) */
++	0x75, 0x10,       /*     Report Size (16) */
++	0x95, 0x03,       /*     Report Count (3) */
++	0x81, 0x06,       /*     Input (Data,Var,Rel) */
++	0xC0,             /*   End Collection */
++	0xC0,             /* End Collection */
++};
++
++/*
++ * Touchpad of the Pad 8 Pro cover: three contacts.  The stock descriptor
++ * declares a 16-bit tip pressure per contact (0..65535), but the MCU always
++ * reports 32 there.  libinput derives its touch-down threshold from that
++ * range and would never see a finger, so the pressure fields are declared
++ * constant: the report layout is unchanged and no pressure axis is exported.
++ */
++static const u8 piano_touchpad_descriptor[] = {
++	0x05, 0x0D,       /* Usage Page (Digitizer) */
++	0x09, 0x05,       /* Usage (Touch Pad) */
++	0xA1, 0x01,       /* Collection (Application) */
++	0x85, 0x19,       /*   Report ID (25) */
++	0x15, 0x00,       /*   Logical Minimum (0) */
++	0x25, 0x01,       /*   Logical Maximum (1) */
++	0x35, 0x00,       /*   Physical Minimum (0) */
++	0x45, 0x01,       /*   Physical Maximum (1) */
++	0x75, 0x01,       /*   Report Size (1) */
++	0x95, 0x02,       /*   Report Count (2) */
++	0x05, 0x09,       /*   Usage Page (Button) */
++	0x09, 0x01,       /*   Usage (Button 1) */
++	0x09, 0x02,       /*   Usage (Button 2) */
++	0x81, 0x02,       /*   Input (Data,Var,Abs) */
++	0x95, 0x06,       /*   Report Count (6) */
++	0x81, 0x01,       /*   Input (Const,Array,Abs) */
++	0x05, 0x0D,       /*   Usage Page (Digitizer) */
++	0x09, 0x22,       /*   Usage (Finger) */
++	0xA1, 0x02,       /*   Collection (Logical) */
++	0x09, 0x42,       /*     Usage (Tip Switch) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x25, 0x01,       /*     Logical Maximum (1) */
++	0x75, 0x01,       /*     Report Size (1) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x09, 0x32,       /*     Usage (In Range) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x09, 0x47,       /*     Usage (Confidence) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x95, 0x05,       /*     Report Count (5) */
++	0x81, 0x03,       /*     Input (Const,Var,Abs) */
++	0x75, 0x08,       /*     Report Size (8) */
++	0x09, 0x51,       /*     Usage (Contact Identifier) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x26, 0xFF, 0xFF, /*     Logical Maximum (65535) */
++	0x75, 0x10,       /*     Report Size (16) */
++	0x09, 0x30,       /*     Usage (Tip Pressure) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x81, 0x03,       /*     Input (Const,Var,Abs), see above */
++	0x05, 0x01,       /*     Usage Page (Generic Desktop) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x26, 0x7F, 0x0C, /*     Logical Maximum (3199) */
++	0x75, 0x10,       /*     Report Size (16) */
++	0x55, 0x0F,       /*     Unit Exponent (-1) */
++	0x65, 0x11,       /*     Unit (0x11) */
++	0x09, 0x30,       /*     Usage (X) */
++	0x35, 0x00,       /*     Physical Minimum (0) */
++	0x46, 0x5E, 0x00, /*     Physical Maximum (94) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x09, 0x31,       /*     Usage (Y) */
++	0x26, 0x57, 0x08, /*     Logical Maximum (2135) */
++	0x46, 0x2A, 0x00, /*     Physical Maximum (42) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0xC0,             /*   End Collection */
++	0xA1, 0x02,       /*   Collection (Logical) */
++	0x05, 0x0D,       /*     Usage Page (Digitizer) */
++	0x09, 0x42,       /*     Usage (Tip Switch) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x25, 0x01,       /*     Logical Maximum (1) */
++	0x75, 0x01,       /*     Report Size (1) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x09, 0x32,       /*     Usage (In Range) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x09, 0x47,       /*     Usage (Confidence) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x95, 0x05,       /*     Report Count (5) */
++	0x81, 0x03,       /*     Input (Const,Var,Abs) */
++	0x75, 0x08,       /*     Report Size (8) */
++	0x09, 0x51,       /*     Usage (Contact Identifier) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x26, 0xFF, 0xFF, /*     Logical Maximum (65535) */
++	0x75, 0x10,       /*     Report Size (16) */
++	0x09, 0x30,       /*     Usage (Tip Pressure) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x81, 0x03,       /*     Input (Const,Var,Abs), see above */
++	0x05, 0x01,       /*     Usage Page (Generic Desktop) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x26, 0x7F, 0x0C, /*     Logical Maximum (3199) */
++	0x75, 0x10,       /*     Report Size (16) */
++	0x55, 0x0F,       /*     Unit Exponent (-1) */
++	0x65, 0x11,       /*     Unit (0x11) */
++	0x09, 0x30,       /*     Usage (X) */
++	0x35, 0x00,       /*     Physical Minimum (0) */
++	0x46, 0x5E, 0x00, /*     Physical Maximum (94) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x09, 0x31,       /*     Usage (Y) */
++	0x26, 0x57, 0x08, /*     Logical Maximum (2135) */
++	0x46, 0x2A, 0x00, /*     Physical Maximum (42) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0xC0,             /*   End Collection */
++	0xA1, 0x02,       /*   Collection (Logical) */
++	0x05, 0x0D,       /*     Usage Page (Digitizer) */
++	0x09, 0x42,       /*     Usage (Tip Switch) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x25, 0x01,       /*     Logical Maximum (1) */
++	0x75, 0x01,       /*     Report Size (1) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x09, 0x32,       /*     Usage (In Range) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x09, 0x47,       /*     Usage (Confidence) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x95, 0x05,       /*     Report Count (5) */
++	0x81, 0x03,       /*     Input (Const,Var,Abs) */
++	0x75, 0x08,       /*     Report Size (8) */
++	0x09, 0x51,       /*     Usage (Contact Identifier) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x26, 0xFF, 0xFF, /*     Logical Maximum (65535) */
++	0x75, 0x10,       /*     Report Size (16) */
++	0x09, 0x30,       /*     Usage (Tip Pressure) */
++	0x95, 0x01,       /*     Report Count (1) */
++	0x81, 0x03,       /*     Input (Const,Var,Abs), see above */
++	0x05, 0x01,       /*     Usage Page (Generic Desktop) */
++	0x15, 0x00,       /*     Logical Minimum (0) */
++	0x26, 0x7F, 0x0C, /*     Logical Maximum (3199) */
++	0x75, 0x10,       /*     Report Size (16) */
++	0x55, 0x0F,       /*     Unit Exponent (-1) */
++	0x65, 0x11,       /*     Unit (0x11) */
++	0x09, 0x30,       /*     Usage (X) */
++	0x35, 0x00,       /*     Physical Minimum (0) */
++	0x46, 0x5E, 0x00, /*     Physical Maximum (94) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0x09, 0x31,       /*     Usage (Y) */
++	0x26, 0x57, 0x08, /*     Logical Maximum (2135) */
++	0x46, 0x2A, 0x00, /*     Physical Maximum (42) */
++	0x81, 0x02,       /*     Input (Data,Var,Abs) */
++	0xC0,             /*   End Collection */
++	0x05, 0x0D,       /*   Usage Page (Digitizer) */
++	0x09, 0x54,       /*   Usage (Contact Count) */
++	0x95, 0x01,       /*   Report Count (1) */
++	0x75, 0x08,       /*   Report Size (8) */
++	0x15, 0x00,       /*   Logical Minimum (0) */
++	0x25, 0x08,       /*   Logical Maximum (8) */
++	0x81, 0x02,       /*   Input (Data,Var,Abs) */
++	0x09, 0x55,       /*   Usage (Contact Count Maximum) */
++	0xB1, 0x02,       /*   Feature (Data,Var,Abs) */
++	0x06, 0x00, 0xFF, /*   Usage Page (Vendor 0xFF00) */
++	0x09, 0xC5,       /*   Usage (Win8 certification blob) */
++	0x15, 0x00,       /*   Logical Minimum (0) */
++	0x26, 0xFF, 0x00, /*   Logical Maximum (255) */
++	0x75, 0x08,       /*   Report Size (8) */
++	0x96, 0x00, 0x01, /*   Report Count (256) */
++	0xB1, 0x02,       /*   Feature (Data,Var,Abs) */
++	0xC0,             /* End Collection */
++};
++
++static int nanosic_wn8030_hid_parse(struct hid_device *hid)
++{
++	struct nanosic_wn8030 *nanosic = hid->driver_data;
++	const struct nanosic_wn8030_variant *variant = nanosic->variant;
++
++	if (hid->product == 0x00A3)
++		return hid_parse_report(hid, (u8 *)variant->kbd_rdesc,
++					variant->kbd_rsize);
++	else if (hid->product == 0x00A1)
++		return hid_parse_report(hid, (u8 *)variant->tp_rdesc,
++					variant->tp_rsize);
++	else
++		return -ENODEV;
++}
++
++static int nanosic_wn8030_hid_start(struct hid_device *hid)
++{
++	/* HID core resets quirks before probe; set this before input mapping. */
++	if (hid->product == 0x00A1)
++		hid->quirks |= HID_QUIRK_NO_INIT_REPORTS;
++
++	return 0;
++}
++
++static void nanosic_wn8030_hid_stop(struct hid_device *hid)
++{
++	hid->claimed = 0;
++}
++
++static int nanosic_wn8030_hid_open(struct hid_device *hid)
++{
++	return 0;
++}
++
++static void nanosic_wn8030_hid_close(struct hid_device *hid)
++{
++}
++
++static int nanosic_wn8030_raw_request(struct hid_device *hid,
++				      unsigned char reportnum,
++				      __u8 *buf, size_t len,
++				      unsigned char rtype, int reqtype)
++{
++	/* The MCU protocol has no HID feature/output report transport. */
++	return -EOPNOTSUPP;
++}
++
++static inline u32 nanosic_wn8030_checksum32(const u8 *data, int size)
++{
++	u32 checksum = 0;
++
++	for (u32 i = 0; i < size; i += 4)
++		checksum += data[i] + (data[i+1] << 8) + (data[i+2] << 16) + (data[i+3] << 24);
++
++	return checksum;
++}
++
++static inline u8 nanosic_wn8030_checksum8(const u8 *data, int size)
++{
++	u8 checksum = 0;
++
++	for (u32 i = 0; i < size; i++)
++		checksum += data[i];
++
++	return checksum;
++}
++
++static int nanosic_wn8030_cmd(struct nanosic_wn8030 *nanosic, const u8 *buf)
++{
++	return regmap_bulk_write(nanosic->regmap, nanosic->variant->cmd_reg,
++				 buf, XM_WN8030_I2C_WRITE);
++}
++
++static int nanosic_wn8030_set_indicator_led(struct nanosic_wn8030 *nanosic, u8 state)
++{
++	u8 buf[XM_WN8030_I2C_WRITE] = { 0x32, 0x00, 0x4E, 0x31,
++					0x80, 0x38, 0x2E, 0x01 };
++
++	buf[8] = state;
++	buf[9] = nanosic_wn8030_checksum8(&buf[2], 7);
++
++	return nanosic_wn8030_cmd(nanosic, buf);
++}
++
++static int nanosic_wn8030_set_kbd_backlight(struct nanosic_wn8030 *nanosic,
++						    u8 brightness)
++{
++	u8 buf[XM_WN8030_I2C_WRITE] = { 0x32, 0x00, 0x4E, 0x31,
++					0x80, 0x38, 0x23, 0x01 };
++
++	buf[8] = brightness;
++	buf[9] = nanosic_wn8030_checksum8(&buf[2], 7);
++
++	return nanosic_wn8030_cmd(nanosic, buf);
++}
++
++static int nanosic_wn8030_sync_kbd_backlight(struct nanosic_wn8030 *nanosic)
++{
++	u8 brightness;
++
++	if (!READ_ONCE(nanosic->keyboard_attached) ||
++	    READ_ONCE(nanosic->suspended))
++		return 0;
++
++	brightness = READ_ONCE(nanosic->input_enabled) ?
++			READ_ONCE(nanosic->kbd_backlight_led.brightness) : 0;
++	return nanosic_wn8030_set_kbd_backlight(nanosic, brightness);
++}
++
++static int nanosic_wn8030_set_caps_led(struct nanosic_wn8030 *nanosic, bool enable)
++{
++	WRITE_ONCE(nanosic->capslock_enabled, enable);
++	if (!READ_ONCE(nanosic->input_enabled))
++		return 0;
++
++	return nanosic_wn8030_set_indicator_led(nanosic,
++						enable ? 0xFD : 0xFC);
++}
++
++static int nanosic_wn8030_sync_micmute_led(struct nanosic_wn8030 *nanosic, bool enable)
++{
++	if (!nanosic->keyboard_attached || READ_ONCE(nanosic->suspended) ||
++	    !nanosic->input_enabled || nanosic->micmute_key_down)
++		return 0;
++
++	return nanosic_wn8030_set_indicator_led(nanosic,
++						enable ? 0xF7 : 0xF3);
++}
++
++static int nanosic_wn8030_micmute_led_set(struct led_classdev *led_cdev,
++					  enum led_brightness brightness)
++{
++	struct nanosic_wn8030 *nanosic =
++		container_of(led_cdev, struct nanosic_wn8030, micmute_led);
++	int ret;
++
++	mutex_lock(&nanosic->conn_mutex);
++	ret = nanosic_wn8030_sync_micmute_led(nanosic,
++					      brightness != LED_OFF);
++	mutex_unlock(&nanosic->conn_mutex);
++
++	return ret;
++}
++
++static int nanosic_wn8030_kbd_backlight_set(struct led_classdev *led_cdev,
++						    enum led_brightness brightness)
++{
++	struct nanosic_wn8030 *nanosic =
++			container_of(led_cdev, struct nanosic_wn8030, kbd_backlight_led);
++	int ret = 0;
++
++	if (brightness > 100)
++		return -EINVAL;
++
++	mutex_lock(&nanosic->conn_mutex);
++	ret = nanosic_wn8030_sync_kbd_backlight(nanosic);
++	mutex_unlock(&nanosic->conn_mutex);
++
++	return ret;
++}
++
++static bool nanosic_wn8030_report_has_key(const u8 *report, u8 usage)
++{
++	int i;
++
++	/* report ID, modifiers, reserved, then six key slots */
++	for (i = 3; i < 9; i++)
++		if (report[i] == usage)
++			return true;
++
++	return false;
++}
++
++static int nanosic_wn8030_set_touchpad(struct nanosic_wn8030 *nanosic, bool enable)
++{
++	u8 buf[XM_WN8030_I2C_WRITE] = { 0x32, 0x00, 0x4E, 0x31,
++					0x80, 0x38, 0x21, 0x01 };
++
++	buf[8] = enable;
++	buf[9] = nanosic_wn8030_checksum8(&buf[2], 7);
++
++	return nanosic_wn8030_cmd(nanosic, buf);
++}
++
++static int nanosic_wn8030_set_kb_power(struct nanosic_wn8030 *nanosic, bool enable)
++{
++	u8 buf[XM_WN8030_I2C_WRITE] = { 0x32, 0x00, 0x4E, 0x31,
++					0x80, 0x38, 0x25, 0x01 };
++
++	buf[8] = enable;
++	buf[9] = nanosic_wn8030_checksum8(&buf[2], 7);
++
++	return nanosic_wn8030_cmd(nanosic, buf);
++}
++
++static int nanosic_wn8030_xm_auth_init(struct nanosic_wn8030 *nanosic)
++{
++	u8 buf[XM_WN8030_I2C_WRITE] = { 0x32, 0x00, 0x4F, 0x31,
++					0x80, 0x38, 0x31, 0x06,
++					0x4d, 0x49, 0x41, 0x55, 0x54, 0x48,
++					0x00 };
++
++	buf[14] = nanosic_wn8030_checksum8(&buf[2], 13);
++
++	return nanosic_wn8030_cmd(nanosic, buf);
++}
++
++static int nanosic_wn8030_xm_auth_s3t1(struct nanosic_wn8030 *nanosic, u8 *key_meta, u8 *challenge)
++{
++	u8 buf[XM_WN8030_I2C_WRITE] = { 0x32, 0x00, 0x4f, 0x31,
++					0x80, 0x38, 0x32, 0x14,
++					0x00, 0x00, 0x00, 0x00,
++					0x00, 0x00, 0x00, 0x00,
++					0x00, 0x00, 0x00, 0x00,
++					0x00, 0x00, 0x00, 0x00,
++					0x00, 0x00, 0x00, 0x00,
++					0x00 };
++
++	memcpy(&buf[8], key_meta, 4);
++	memcpy(&buf[12], challenge, 16);
++	buf[28] = nanosic_wn8030_checksum8(&buf[2], 26);
++
++	return nanosic_wn8030_cmd(nanosic, buf);
++}
++
++static int nanosic_wn8030_xm_auth_s5t1(struct nanosic_wn8030 *nanosic, u8 *token)
++{
++	u8 buf[XM_WN8030_I2C_WRITE] = { 0x32, 0x00, 0x4f, 0x31,
++					0x80, 0x38, 0x33, 0x10,
++					0x00, 0x00, 0x00, 0x00,
++					0x00, 0x00, 0x00, 0x00,
++					0x00, 0x00, 0x00, 0x00,
++					0x00, 0x00, 0x00, 0x00,
++					0x00 };
++
++	memcpy(&buf[8], token, 16);
++	buf[24] = nanosic_wn8030_checksum8(&buf[2], 22);
++
++	return nanosic_wn8030_cmd(nanosic, buf);
++}
++
++/*
++ * The keyboard advertises two key-meta candidates in its auth-init frame.
++ * The stock auth helper takes the first unless its high bit is set, in
++ * which case the second one is the offline key.
++ */
++static void nanosic_wn8030_choose_key_meta(const u8 *p, u8 key_meta[4])
++{
++	const u8 *k1 = &p[24];
++	const u8 *k2 = &p[28];
++
++	if ((k1[0] & 0x40) != 0x40)
++		memcpy(key_meta, k1, 4);
++	else
++		memcpy(key_meta, k2, 4);
++}
++
++static int nanosic_wn8030_output_report(struct hid_device *hid, u8 *buf, size_t count)
++{
++	struct nanosic_wn8030 *nanosic = hid->driver_data;
++
++	//print_hex_dump(KERN_INFO, "output_report: ", DUMP_PREFIX_NONE, 16, 1, buf, count, false);
++
++	if (!count)
++		return -EINVAL;
++
++	if (buf[0] == 0x5 && count > 1)
++		nanosic_wn8030_set_caps_led(nanosic,
++					    buf[1] & nanosic->variant->caps_led_mask);
++
++	return count;
++}
++
++static struct hid_ll_driver nanosic_wn8030_hid_ll_driver = {
++	.parse = nanosic_wn8030_hid_parse,
++	.start = nanosic_wn8030_hid_start,
++	.stop = nanosic_wn8030_hid_stop,
++	.open = nanosic_wn8030_hid_open,
++	.close = nanosic_wn8030_hid_close,
++	.raw_request = nanosic_wn8030_raw_request,
++	.output_report = nanosic_wn8030_output_report,
++};
++
++static void nanosic_wn8030_add_keyboard_hid(struct nanosic_wn8030 *nanosic)
++{
++	struct hid_device *hid;
++
++	hid = hid_allocate_device();
++	if (IS_ERR(hid)) {
++		dev_err(nanosic->dev, "failed allocate keyboard hid device");
++		nanosic->hid_keyboard = NULL;
++		return;
++	}
++
++	hid->driver_data = nanosic;
++	hid->ll_driver = &nanosic_wn8030_hid_ll_driver;
++	hid->bus = BUS_I2C;
++	hid->dev.parent = nanosic->dev;
++	hid->vendor = 0x15D9;
++	hid->product = 0x00A3;
++	sprintf(hid->name, "%s", "Xiaomi Keyboard");
++
++	if (hid_add_device(hid)) {
++		dev_err(nanosic->dev, "failed add keyboard hid device");
++		hid_destroy_device(hid);
++		nanosic->hid_keyboard = NULL;
++		return;
++	}
++
++	nanosic->hid_keyboard = hid;
++}
++
++static void nanosic_wn8030_add_touchpad_hid(struct nanosic_wn8030 *nanosic)
++{
++	struct hid_device *hid;
++
++	hid = hid_allocate_device();
++	if (IS_ERR(hid)) {
++		dev_err(nanosic->dev, "failed allocate touchpad hid device");
++		nanosic->hid_touchpad = NULL;
++		return;
++	}
++
++	hid->driver_data = nanosic;
++	hid->ll_driver = &nanosic_wn8030_hid_ll_driver;
++	hid->bus = BUS_I2C;
++	hid->dev.parent = nanosic->dev;
++	hid->vendor = 0x15D9;
++	hid->product = 0x00A1;
++	sprintf(hid->name, "%s", "Xiaomi Touchpad");
++
++	if (hid_add_device(hid)) {
++		dev_err(nanosic->dev, "failed add touchpad hid device");
++		hid_destroy_device(hid);
++		nanosic->hid_touchpad = NULL;
++		return;
++	}
++
++	nanosic->hid_touchpad = hid;
++}
++
++static void nanosic_wn8030_publish_hinge(struct nanosic_wn8030 *nanosic,
++					 u16 flags, s16 x, s16 y, s16 z)
++{
++	struct nanosic_hinge_sample sample = {
++		.version = NANOSIC_HINGE_ABI_VERSION,
++		.flags = flags,
++		.x = x,
++		.y = y,
++		.z = z,
++	};
++	unsigned long irq_flags;
++
++	spin_lock_irqsave(&nanosic->hinge_lock, irq_flags);
++	nanosic->hinge_sample = sample;
++	WRITE_ONCE(nanosic->hinge_sequence, nanosic->hinge_sequence + 1);
++	spin_unlock_irqrestore(&nanosic->hinge_lock, irq_flags);
++	wake_up_interruptible_poll(&nanosic->hinge_read_wq,
++				   EPOLLIN | EPOLLRDNORM);
++}
++
++static ssize_t keyboard_attached_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct nanosic_wn8030 *nanosic = dev_get_drvdata(dev->parent);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(nanosic->keyboard_attached));
++}
++static DEVICE_ATTR_RO(keyboard_attached);
++
++static struct attribute *nanosic_hinge_attrs[] = {
++	&dev_attr_keyboard_attached.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(nanosic_hinge);
++
++/*
++ * Vendor reports (0x22/0x23/0x24) start with the report ID at p[0]; p[2..3]
++ * carry the 0x38 0x80 route and p[4] the vendor command.
++ */
++static void nanosic_wn8030_handle_vendor(struct nanosic_wn8030 *nanosic,
++					 const u8 *p, int len)
++{
++	bool notify_plugin = false;
++	bool plugin_attached = false;
++
++	if (len < 12 || p[2] != 0x38 || p[3] != 0x80)
++		return;
++
++	/* WN8012(KB) -> HOST, keyboard accelerometer. */
++	if (p[4] == 0x64 &&
++	    p[5] == 0x06) {
++		u16 flags = NANOSIC_HINGE_SAMPLE_VALID;
++		int x, y, z;
++
++		x = sign_extend32(((u16)p[7] << 4) | (p[6] >> 4), 11);
++		y = sign_extend32(((u16)p[9] << 4) | (p[8] >> 4), 11);
++		z = sign_extend32(((u16)p[11] << 4) | (p[10] >> 4), 11);
++		if (READ_ONCE(nanosic->keyboard_attached))
++			flags |= NANOSIC_HINGE_SAMPLE_ATTACHED;
++		nanosic_wn8030_publish_hinge(nanosic, flags, x, -y, -z);
++	}
++	/* WN8012(KB) -> HOST, kb detect/attach state info */
++	else if (p[4] == 0xa2) {
++		mutex_lock(&nanosic->conn_mutex);
++		if (((p[9] & 0x3) == 0x3) && !nanosic->keyboard_attached) {
++			bool input_enabled = READ_ONCE(nanosic->input_enabled);
++
++			/* Caps LED state saved between reconnects by WN8030 */
++			nanosic_wn8030_set_caps_led(nanosic, false);
++			nanosic_wn8030_set_touchpad(nanosic, input_enabled);
++			nanosic_wn8030_add_keyboard_hid(nanosic);
++			nanosic_wn8030_add_touchpad_hid(nanosic);
++			nanosic->keyboard_attached = true;
++			if (input_enabled) {
++				u8 micmute_led = READ_ONCE(nanosic->micmute_led.brightness) ?
++						  0xF7 : 0xF3;
++
++				nanosic_wn8030_set_indicator_led(nanosic, micmute_led);
++			} else {
++				nanosic_wn8030_set_indicator_led(nanosic, 0xFC);
++				nanosic_wn8030_set_indicator_led(nanosic, 0xF3);
++			}
++			nanosic_wn8030_sync_kbd_backlight(nanosic);
++			schedule_delayed_work(&nanosic->wake_worker, msecs_to_jiffies(12000));
++			notify_plugin = true;
++			plugin_attached = true;
++		} else if (((p[9] & 0x3) == 0x0) && nanosic->keyboard_attached) {
++			cancel_delayed_work_sync(&nanosic->wake_worker);
++			nanosic->micmute_key_down = false;
++			if (nanosic->hid_keyboard) {
++				hid_destroy_device(nanosic->hid_keyboard);
++				nanosic->hid_keyboard = NULL;
++			}
++			if (nanosic->hid_touchpad) {
++				hid_destroy_device(nanosic->hid_touchpad);
++				nanosic->hid_touchpad = NULL;
++			}
++			nanosic->keyboard_attached = false;
++			notify_plugin = true;
++			plugin_attached = false;
++		}
++		mutex_unlock(&nanosic->conn_mutex);
++
++		if (notify_plugin) {
++			u16 hinge_flags;
++
++			hinge_flags = plugin_attached ?
++				NANOSIC_HINGE_SAMPLE_ATTACHED : 0;
++			nanosic_wn8030_publish_hinge(nanosic, hinge_flags,
++						     0, 0, 0);
++			sysfs_notify(&nanosic->hinge_misc.this_device->kobj, NULL,
++				     "keyboard_attached");
++			kobject_uevent(&nanosic->hinge_misc.this_device->kobj,
++				       KOBJ_CHANGE);
++		}
++	}
++	/*
++	 * WN8012(KB) -> HOST, kb auth
++	 * 0x0/0x1 - init auth, 0x64 - repeat request auth
++	 *
++	 * The OEM nanosic_driver.ko has no MiAuth path: it hands the request to
++	 * /dev/nanodev0 and the Android AIDL HAL
++	 * (vendor.xiaomi.hardware.keyboardnanoapp_aidl-service) answers with a
++	 * token derived from a vendor key we cannot reach from Linux.  Any
++	 * partial answer we send - "MIAUTH", s3t1, or a zero token - starts a
++	 * challenge the MCU never accepts, and a few minutes later it stops
++	 * scanning keys while it keeps streaming the accelerometer.  That is the
++	 * "works, then goes silent" symptom.  Stay out of the handshake unless a
++	 * token provider is explicitly wired up.
++	 */
++	else if (p[4] == 0x24 && mi_auth) {
++		if (len < 7 || p[6] == 0x01 || p[6] == 0x64)
++			nanosic_wn8030_xm_auth_init(nanosic);
++	}
++	/* WN8012(KB) -> HOST, kb auth init */
++	else if (p[4] == 0x31 && len >= 32 && mi_auth) {
++		u8 key_meta[4] = { 0x00, 0x00, 0x00, 0x02 };
++		u8 challenge[16];
++
++		nanosic_wn8030_choose_key_meta(p, key_meta);
++		get_random_bytes(challenge, sizeof(challenge));
++
++		reinit_completion(&nanosic->auth_token_ready);
++		memcpy(nanosic->auth_uid, &p[8], 16);
++
++		nanosic_wn8030_xm_auth_s3t1(nanosic, key_meta, challenge);
++	}
++	/* WN8012(KB) -> HOST, kb auth s3t1 */
++	else if (p[4] == 0x32 && len >= 38 && mi_auth) {
++		memcpy(nanosic->auth_challenge, &p[22], 16);
++		nanosic->auth_request_pending = true;
++		wake_up_interruptible(&nanosic->auth_read_wq);
++		if (!nanosic->auth_open) {
++			/*
++			 * No token provider.  Do not stall the IRQ thread for
++			 * seconds; the keyboard still delivers HID reports.
++			 */
++			nanosic->auth_request_pending = false;
++		} else if (wait_for_completion_interruptible_timeout(&nanosic->auth_token_ready,
++								     msecs_to_jiffies(2000)) <= 0) {
++			dev_err(nanosic->dev, "timeout waiting for keyboard auth token\n");
++			nanosic->auth_request_pending = false;
++		} else {
++			int ret;
++
++			ret = nanosic_wn8030_xm_auth_s5t1(nanosic, nanosic->auth_token);
++			nanosic->auth_request_pending = false;
++			if (!ret) {
++				mutex_lock(&nanosic->conn_mutex);
++				nanosic_wn8030_sync_kbd_backlight(nanosic);
++				mutex_unlock(&nanosic->conn_mutex);
++			}
++		}
++	}
++}
++
++/*
++ * Hand one report to its consumer.  @len is what is left of the read frame
++ * from @p on; returns the length of the report, or 0 if the frame ends here.
++ */
++static int nanosic_wn8030_dispatch(struct nanosic_wn8030 *nanosic,
++				   const u8 *p, int len)
++{
++	const struct nanosic_wn8030_variant *variant = nanosic->variant;
++	int size;
++
++	switch (p[0]) {
++	case 0x2:
++		size = 8;
++		break;
++	case 0x5:
++		size = 9;
++		break;
++	case 0x6:
++		size = variant->consumer_len;
++		break;
++	case 0x19:
++		size = variant->touchpad_len;
++		break;
++	case 0x22:
++		size = 16;
++		break;
++	case 0x23:
++		size = 32;
++		break;
++	case 0x24:
++	case 0x26:
++		size = len;
++		break;
++	default:
++		return 0;
++	}
++
++	if (size > len)
++		return 0;
++
++	switch (p[0]) {
++	case 0x2:
++		if (READ_ONCE(nanosic->input_enabled) && nanosic->hid_keyboard)
++			hid_input_report(nanosic->hid_keyboard, HID_INPUT_REPORT,
++					 (u8 *)p, size, 0);
++		break;
++	case 0x5: {
++		bool micmute_down;
++		bool micmute_was_down;
++
++		if (!READ_ONCE(nanosic->input_enabled))
++			break;
++		micmute_down = nanosic_wn8030_report_has_key(p, 0x6f);
++		micmute_was_down = READ_ONCE(nanosic->micmute_key_down);
++		if (micmute_down && !micmute_was_down)
++			WRITE_ONCE(nanosic->micmute_key_down, true);
++		if (nanosic->hid_keyboard)
++			hid_input_report(nanosic->hid_keyboard, HID_INPUT_REPORT,
++					 (u8 *)p, size, 0);
++		if (!micmute_down && micmute_was_down) {
++			bool enable;
++
++			/* Do not send the LED command before the key release report. */
++			mutex_lock(&nanosic->conn_mutex);
++			nanosic->micmute_key_down = false;
++			enable = READ_ONCE(nanosic->micmute_led.brightness) != LED_OFF;
++			nanosic_wn8030_sync_micmute_led(nanosic, enable);
++			mutex_unlock(&nanosic->conn_mutex);
++		}
++		break;
++	}
++	case 0x6:
++		if (READ_ONCE(nanosic->input_enabled) && nanosic->hid_keyboard)
++			hid_input_report(nanosic->hid_keyboard, HID_INPUT_REPORT,
++					 (u8 *)p, size, 0);
++		break;
++	case 0x19:
++		if (READ_ONCE(nanosic->input_enabled) && nanosic->hid_touchpad)
++			hid_input_report(nanosic->hid_touchpad, HID_INPUT_REPORT,
++					 (u8 *)p, size, 0);
++		break;
++	default:
++		/* A lone report may run on into the rest of the frame. */
++		nanosic_wn8030_handle_vendor(nanosic, p,
++					     variant->packed_reports ? size : len);
++		break;
++	}
++
++	return size;
++}
++
++static irqreturn_t nanosic_wn8030_handler(int irq, void *data)
++{
++	int ret;
++	struct nanosic_wn8030 *nanosic = data;
++	u8 buf[XM_WN8030_I2C_READ];
++	int len, size, off;
++
++	/* After sleep pin deactivated, fw will trigger irq to notify about
++	 * successful resume, second irq will tell about kb connection state
++	 */
++	if (READ_ONCE(nanosic->suspended)) {
++		WRITE_ONCE(nanosic->suspended, false);
++		schedule_work(&nanosic->input_state_work);
++		if (!nanosic->variant->packed_reports)
++			return IRQ_HANDLED;
++	}
++
++	ret = regmap_bulk_read(nanosic->regmap, 0x4c, buf, sizeof(buf));
++	if (ret) {
++		dev_warn(nanosic->dev, "failed to read data on irq %d\n", ret);
++		return IRQ_HANDLED;
++	}
++
++	/* Bad data */
++	if (buf[0] != 0x57 || buf[2] == 0x0) {
++		dev_warn_ratelimited(nanosic->dev,
++				     "discarding frame hdr=%02x ctx=%02x len=%02x\n",
++				     buf[0], buf[2], buf[3]);
++		return IRQ_HANDLED;
++	}
++
++	off = 3;
++	do {
++		len = sizeof(buf) - off;
++		size = nanosic_wn8030_dispatch(nanosic, &buf[off], len);
++		off += size;
++	} while (nanosic->variant->packed_reports && size && off < sizeof(buf));
++
++	//print_hex_dump(KERN_INFO, "", DUMP_PREFIX_OFFSET, 16, 1, buf, sizeof(buf), false);
++
++	return IRQ_HANDLED;
++}
++
++static int nanosic_wn8030_bl_write(struct nanosic_wn8030 *nanosic,
++				   const void *buf, size_t len)
++{
++	int ret;
++
++	ret = regmap_bulk_write(nanosic->regmap, WN8030_BL_REG, buf, len);
++	if (nanosic->variant->bl_write_ms)
++		msleep(nanosic->variant->bl_write_ms);
++
++	return ret;
++}
++
++static int nanosic_wn8030_bl_cmd(struct nanosic_wn8030 *nanosic, u8 cmd)
++{
++	return nanosic_wn8030_bl_write(nanosic, &cmd, 1);
++}
++
++static int nanosic_wn8030_check_boot_id(struct nanosic_wn8030 *nanosic)
++{
++	int ret;
++	unsigned int boot_id;
++
++	ret = nanosic_wn8030_bl_cmd(nanosic, 0x04);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to set read address\n");
++		return ret;
++	}
++
++	ret = regmap_read(nanosic->regmap, WN8030_BL_REG, &boot_id);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to read bootloader id\n");
++		return ret;
++	}
++
++	if (boot_id != 0xc8) {
++		dev_err(nanosic->dev, "unexpected bootloader id 0x%x\n", boot_id);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int nanosic_wn8030_get_boot_state(struct nanosic_wn8030 *nanosic)
++{
++	int ret;
++	unsigned int boot_state;
++
++	ret = nanosic_wn8030_bl_cmd(nanosic, 0x05);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to set read address\n");
++		return ret;
++	}
++
++	ret = regmap_read(nanosic->regmap, WN8030_BL_REG, &boot_state);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to read bootloader state\n");
++		return ret;
++	}
++
++	return boot_state;
++}
++
++static int nanosic_wn8030_send_header(struct nanosic_wn8030 *nanosic, const u8 *fw_buf, u32 *ram_code_size)
++{
++	int ret;
++	struct wn8030_header_cmd hdr_cmd = {0};
++	struct wn8030_bin_header *bin_hdr = (struct wn8030_bin_header *)&fw_buf[WN8030_HEADER_ADDR];
++
++	hdr_cmd.cmd = 0x06; /* header send cmd */
++	memcpy(hdr_cmd.flag, bin_hdr->flag, sizeof(hdr_cmd.flag));
++	hdr_cmd.chip_id = 0x8140;
++	hdr_cmd.ram_code_source = 0x2345;
++	hdr_cmd.ram_code_dest = 0x40;
++	hdr_cmd.ram_code_size = bin_hdr->ram_code_size;
++	*ram_code_size = bin_hdr->ram_code_size;
++	hdr_cmd.code_entry = bin_hdr->code_entry;
++	hdr_cmd.code_entry = bin_hdr->code_entry;
++	hdr_cmd.pid = bin_hdr->pid;
++	hdr_cmd.vid = bin_hdr->vid;
++	hdr_cmd.major_version = bin_hdr->major_version;
++	hdr_cmd.minor_version = bin_hdr->minor_version;
++	hdr_cmd.image_size = 0;
++	hdr_cmd.ram_code_checksum = nanosic_wn8030_checksum32(&fw_buf[WN8030_CODE_ADDR], hdr_cmd.ram_code_size);
++	hdr_cmd.image_checksum = 0;
++	hdr_cmd.header_checksum = nanosic_wn8030_checksum8((u8 *)&hdr_cmd + 1, 64);
++
++	ret = nanosic_wn8030_bl_write(nanosic, &hdr_cmd, sizeof(hdr_cmd));
++	if (ret) {
++		dev_err(nanosic->dev, "failed to send header\n");
++		return ret;
++	}
++
++	ret = nanosic_wn8030_get_boot_state(nanosic);
++	if (ret < 0)
++		return ret;
++
++	if (ret != 0x1) {
++		dev_err(nanosic->dev, "unexpected bootloader state after sending header %d\n", ret);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int nanosic_wn8030_send_data(struct nanosic_wn8030 *nanosic, const u8 *fw_buf, u32 ram_code_size)
++{
++	int ret;
++	struct wn8030_send_cmd send_cmd;
++	unsigned int offset = 0;
++
++	while (ram_code_size > offset) {
++		unsigned int send_size;
++
++		memset(&send_cmd, 0, sizeof(send_cmd));
++		send_cmd.cmd = 0x07;
++		send_cmd.ram_dest = cpu_to_be32(offset);
++
++		if (ram_code_size - offset < 503)
++			send_size = ram_code_size - offset;
++		else
++			send_size = 503;
++
++		send_cmd.size = cpu_to_be32(send_size);
++		memcpy(send_cmd.data, &fw_buf[WN8030_CODE_ADDR+offset], send_size);
++
++		ret = nanosic_wn8030_bl_write(nanosic, &send_cmd, sizeof(send_cmd));
++		if (ret) {
++			dev_err(nanosic->dev, "failed to send data to 0x%x\n", offset);
++			return ret;
++		}
++		offset += send_size;
++	}
++
++	return 0;
++}
++
++static int nanosic_wn8030_load_fw(struct nanosic_wn8030 *nanosic)
++{
++	int ret;
++	const struct firmware *firmware;
++	unsigned int ram_code_size;
++
++	ret = request_firmware(&firmware, "nanosic/MCU_Upgrade.bin", nanosic->dev);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to load MCU firmware\n");
++		return ret;
++	}
++
++	if (firmware->size < 0xA000) {
++		dev_err(nanosic->dev, "invalid firmware size\n");
++		ret = -EINVAL;
++		goto exit;
++	}
++
++	if (strncmp(&firmware->data[0x7FC0], "NANO IC", 7) != 0) {
++		dev_err(nanosic->dev, "invalid firmware header\n");
++		ret = -EINVAL;
++		goto exit;
++	}
++
++	ret = nanosic_wn8030_send_header(nanosic, firmware->data, &ram_code_size);
++	if (ret)
++		goto exit;
++
++	ret = nanosic_wn8030_send_data(nanosic, firmware->data, ram_code_size);
++	if (ret)
++		goto exit;
++
++	ret = nanosic_wn8030_bl_cmd(nanosic, 0x08);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to start firmware verification\n");
++		goto exit;
++	}
++
++	msleep(10);
++
++	ret = nanosic_wn8030_get_boot_state(nanosic);
++	if (ret < 0)
++		goto exit;
++
++	if (ret != 0x3) {
++		dev_err(nanosic->dev, "bootloader failed to verify firmware %d\n", ret);
++		ret = -EINVAL;
++		goto exit;
++	}
++
++	ret = nanosic_wn8030_bl_cmd(nanosic, 0x09);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to boot firmware\n");
++		goto exit;
++	}
++
++	msleep(50);
++
++exit:
++	release_firmware(firmware);
++
++	return ret;
++}
++
++static int nanosic_wn8030_power_on(struct nanosic_wn8030 *nanosic)
++{
++	const struct nanosic_wn8030_variant *variant = nanosic->variant;
++	int ret;
++
++	/*
++	 * One at a time, I/O first: regulator_bulk_enable() gives no order,
++	 * and the 3.3 V supply must never be up while the 1.8 V I/O supply
++	 * is down.
++	 */
++	ret = regulator_enable(nanosic->supplies[0].consumer);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to enable %s\n",
++			nanosic->supplies[0].supply);
++		return ret;
++	}
++
++	ret = regulator_enable(nanosic->supplies[1].consumer);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to enable %s\n",
++			nanosic->supplies[1].supply);
++		regulator_disable(nanosic->supplies[0].consumer);
++		return ret;
++	}
++
++	if (variant->reset_ms) {
++		gpiod_set_value_cansleep(nanosic->reset_gpio, 1);
++		msleep(variant->reset_ms);
++	}
++	gpiod_set_value_cansleep(nanosic->reset_gpio, 0);
++	msleep(variant->boot_ms); /* WN8030 bootrom start */
++	gpiod_set_value_cansleep(nanosic->sleep_gpio, 0);
++	if (variant->wake_ms)
++		msleep(variant->wake_ms);
++
++	return 0;
++}
++
++static void nanosic_wn8030_power_off(struct nanosic_wn8030 *nanosic)
++{
++	gpiod_set_value_cansleep(nanosic->sleep_gpio, 1);
++	gpiod_set_value_cansleep(nanosic->reset_gpio, 1);
++	msleep(10);
++	regulator_disable(nanosic->supplies[1].consumer);
++	regulator_disable(nanosic->supplies[0].consumer);
++}
++
++static void nanosic_wn8030_wake_worker(struct work_struct *data)
++{
++	struct nanosic_wn8030 *nanosic =
++		container_of(data, struct nanosic_wn8030, wake_worker.work);
++
++	nanosic_wn8030_set_kb_power(nanosic, true);
++	schedule_delayed_work(&nanosic->wake_worker, msecs_to_jiffies(12000));
++}
++
++static void nanosic_wn8030_release_inputs(struct nanosic_wn8030 *nanosic)
++{
++	u8 keyboard[9] = { 0x05 };
++	u8 consumer[3] = { 0x06 };
++	u8 touchpad[21] = { 0x19 };
++
++	if (nanosic->hid_keyboard) {
++		hid_input_report(nanosic->hid_keyboard, HID_INPUT_REPORT,
++				 keyboard, sizeof(keyboard), 0);
++		hid_input_report(nanosic->hid_keyboard, HID_INPUT_REPORT,
++				 consumer, sizeof(consumer), 0);
++	}
++	if (nanosic->hid_touchpad)
++		hid_input_report(nanosic->hid_touchpad, HID_INPUT_REPORT,
++				 touchpad, nanosic->variant->touchpad_len, 0);
++	WRITE_ONCE(nanosic->micmute_key_down, false);
++}
++
++static void nanosic_wn8030_input_state_work(struct work_struct *work)
++{
++	struct nanosic_wn8030 *nanosic =
++		container_of(work, struct nanosic_wn8030, input_state_work);
++	bool enable = READ_ONCE(nanosic->userspace_angle_enabled) &&
++		      !READ_ONCE(nanosic->lid_closed) &&
++		      !READ_ONCE(nanosic->tablet_mode);
++	u8 caps_led;
++	u8 micmute_led;
++
++	mutex_lock(&nanosic->conn_mutex);
++	caps_led = READ_ONCE(nanosic->capslock_enabled) ? 0xFD : 0xFC;
++	micmute_led = READ_ONCE(nanosic->micmute_led.brightness) ? 0xF7 : 0xF3;
++	if (enable != READ_ONCE(nanosic->input_enabled)) {
++		dev_info(nanosic->dev,
++			 "HID input %s (angle=%d lid=%d tablet=%d attached=%d)\n",
++			 enable ? "enabled" : "disabled",
++			 READ_ONCE(nanosic->userspace_angle_enabled),
++			 READ_ONCE(nanosic->lid_closed),
++			 READ_ONCE(nanosic->tablet_mode),
++			 READ_ONCE(nanosic->keyboard_attached));
++		WRITE_ONCE(nanosic->input_enabled, enable);
++		if (!enable)
++			nanosic_wn8030_release_inputs(nanosic);
++	}
++
++	if (!nanosic->keyboard_attached || READ_ONCE(nanosic->suspended))
++		goto out;
++
++	nanosic_wn8030_set_touchpad(nanosic, enable);
++	if (enable) {
++		nanosic_wn8030_set_indicator_led(nanosic, caps_led);
++		nanosic_wn8030_set_indicator_led(nanosic, micmute_led);
++	} else {
++		nanosic_wn8030_set_indicator_led(nanosic, 0xFC);
++		nanosic_wn8030_set_indicator_led(nanosic, 0xF3);
++	}
++	nanosic_wn8030_sync_kbd_backlight(nanosic);
++
++out:
++	mutex_unlock(&nanosic->conn_mutex);
++}
++
++static void nanosic_wn8030_hall_event(struct input_handle *handle,
++				      unsigned int type,
++				      unsigned int code, int value)
++{
++	struct nanosic_wn8030 *nanosic = handle->private;
++
++	if (type != EV_SW || (code != SW_LID && code != SW_TABLET_MODE))
++		return;
++
++	if (code == SW_LID)
++		WRITE_ONCE(nanosic->lid_closed, value);
++	else
++		WRITE_ONCE(nanosic->tablet_mode, value);
++	schedule_work(&nanosic->input_state_work);
++}
++
++static int nanosic_wn8030_hall_connect(struct input_handler *handler,
++				       struct input_dev *dev,
++				       const struct input_device_id *id)
++{
++	struct nanosic_wn8030 *nanosic = handler->private;
++	struct input_handle *handle = &nanosic->hall_handle;
++	int ret;
++
++	if (handle->dev)
++		return -EEXIST;
++
++	handle->dev = input_get_device(dev);
++	handle->handler = handler;
++	handle->name = "nanosic-hall-state";
++	handle->private = nanosic;
++
++	ret = input_register_handle(handle);
++	if (ret)
++		goto err_put_device;
++
++	ret = input_open_device(handle);
++	if (ret)
++		goto err_unregister_handle;
++
++	WRITE_ONCE(nanosic->lid_closed, test_bit(SW_LID, dev->sw));
++	WRITE_ONCE(nanosic->tablet_mode, test_bit(SW_TABLET_MODE, dev->sw));
++	schedule_work(&nanosic->input_state_work);
++
++	return 0;
++
++err_unregister_handle:
++	input_unregister_handle(handle);
++err_put_device:
++	input_put_device(handle->dev);
++	handle->dev = NULL;
++	return ret;
++}
++
++static void nanosic_wn8030_hall_disconnect(struct input_handle *handle)
++{
++	struct nanosic_wn8030 *nanosic = handle->private;
++
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	input_put_device(handle->dev);
++	handle->dev = NULL;
++	WRITE_ONCE(nanosic->lid_closed, false);
++	WRITE_ONCE(nanosic->tablet_mode, false);
++	schedule_work(&nanosic->input_state_work);
++}
++
++static const struct input_device_id nanosic_wn8030_hall_ids[] = {
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
++			 INPUT_DEVICE_ID_MATCH_SWBIT,
++		.evbit = { [BIT_WORD(EV_SW)] = BIT_MASK(EV_SW) },
++		.swbit = { [BIT_WORD(SW_LID)] = BIT_MASK(SW_LID) |
++						BIT_MASK(SW_TABLET_MODE) },
++	},
++	{ }
++};
++
++struct nanosic_hinge_file {
++	struct nanosic_wn8030 *nanosic;
++	u32 sequence;
++};
++
++static int nanosic_hinge_open(struct inode *inode, struct file *file)
++{
++	struct nanosic_wn8030 *nanosic =
++		container_of(file->private_data, struct nanosic_wn8030, hinge_misc);
++	struct nanosic_hinge_file *ctx;
++
++	ctx = kzalloc_obj(*ctx);
++	if (!ctx)
++		return -ENOMEM;
++
++	mutex_lock(&nanosic->conn_mutex);
++	if (nanosic->hinge_open) {
++		mutex_unlock(&nanosic->conn_mutex);
++		kfree(ctx);
++		return -EBUSY;
++	}
++	nanosic->hinge_open = true;
++	mutex_unlock(&nanosic->conn_mutex);
++
++	ctx->nanosic = nanosic;
++	file->private_data = ctx;
++	return 0;
++}
++
++static int nanosic_hinge_release(struct inode *inode, struct file *file)
++{
++	struct nanosic_hinge_file *ctx = file->private_data;
++	struct nanosic_wn8030 *nanosic = ctx->nanosic;
++
++	mutex_lock(&nanosic->conn_mutex);
++	nanosic->hinge_open = false;
++	WRITE_ONCE(nanosic->userspace_angle_enabled, true);
++	mutex_unlock(&nanosic->conn_mutex);
++	schedule_work(&nanosic->input_state_work);
++	kfree(ctx);
++	return 0;
++}
++
++static ssize_t nanosic_hinge_read(struct file *file, char __user *buf,
++				  size_t count, loff_t *off)
++{
++	struct nanosic_hinge_file *ctx = file->private_data;
++	struct nanosic_wn8030 *nanosic = ctx->nanosic;
++	struct nanosic_hinge_sample sample;
++	unsigned long flags;
++	int ret;
++
++	if (count != sizeof(sample))
++		return -EINVAL;
++
++	if (file->f_flags & O_NONBLOCK) {
++		if (READ_ONCE(nanosic->hinge_sequence) == ctx->sequence)
++			return -EAGAIN;
++	} else {
++		ret = wait_event_interruptible(nanosic->hinge_read_wq,
++					       READ_ONCE(nanosic->hinge_sequence) !=
++					       ctx->sequence);
++		if (ret)
++			return ret;
++	}
++
++	spin_lock_irqsave(&nanosic->hinge_lock, flags);
++	sample = nanosic->hinge_sample;
++	ctx->sequence = nanosic->hinge_sequence;
++	spin_unlock_irqrestore(&nanosic->hinge_lock, flags);
++
++	if (copy_to_user(buf, &sample, sizeof(sample)))
++		return -EFAULT;
++	return sizeof(sample);
++}
++
++static ssize_t nanosic_hinge_write(struct file *file, const char __user *buf,
++				   size_t count, loff_t *off)
++{
++	struct nanosic_hinge_file *ctx = file->private_data;
++	struct nanosic_hinge_control control;
++
++	if (count != sizeof(control))
++		return -EINVAL;
++	if (copy_from_user(&control, buf, sizeof(control)))
++		return -EFAULT;
++	if (control.version != NANOSIC_HINGE_ABI_VERSION ||
++	    control.flags & ~NANOSIC_HINGE_CONTROL_ENABLE)
++		return -EINVAL;
++
++	WRITE_ONCE(ctx->nanosic->userspace_angle_enabled,
++		   control.flags & NANOSIC_HINGE_CONTROL_ENABLE);
++	schedule_work(&ctx->nanosic->input_state_work);
++	return sizeof(control);
++}
++
++static __poll_t nanosic_hinge_poll(struct file *file, poll_table *wait)
++{
++	struct nanosic_hinge_file *ctx = file->private_data;
++	struct nanosic_wn8030 *nanosic = ctx->nanosic;
++
++	poll_wait(file, &nanosic->hinge_read_wq, wait);
++	if (READ_ONCE(nanosic->hinge_sequence) != ctx->sequence)
++		return EPOLLIN | EPOLLRDNORM;
++	return 0;
++}
++
++static const struct file_operations nanosic_hinge_fops = {
++	.owner = THIS_MODULE,
++	.open = nanosic_hinge_open,
++	.release = nanosic_hinge_release,
++	.read = nanosic_hinge_read,
++	.write = nanosic_hinge_write,
++	.poll = nanosic_hinge_poll,
++	.llseek = noop_llseek,
++};
++
++struct nanosic_auth_req {
++	u8 uid[16];
++	u8 challenge[16];
++};
++
++static int nanosic_auth_open(struct inode *inode, struct file *file)
++{
++	struct nanosic_wn8030 *nanosic =
++		container_of(file->private_data, struct nanosic_wn8030, auth_misc);
++
++	if (nanosic->auth_open)
++		return -EBUSY;
++	nanosic->auth_open = true;
++	file->private_data = nanosic;
++	return 0;
++}
++
++static int nanosic_auth_release(struct inode *inode, struct file *file)
++{
++	struct nanosic_wn8030 *nanosic = file->private_data;
++
++	nanosic->auth_open = false;
++	return 0;
++}
++
++static ssize_t nanosic_auth_read(struct file *file, char __user *buf,
++				 size_t count, loff_t *off)
++{
++	struct nanosic_wn8030 *nanosic = file->private_data;
++	struct nanosic_auth_req req;
++	int ret;
++
++	if (count != sizeof(req))
++		return -EINVAL;
++
++	ret = wait_event_interruptible(nanosic->auth_read_wq,
++				       nanosic->auth_request_pending);
++	if (ret)
++		return ret;
++
++	memcpy(req.uid, nanosic->auth_uid, sizeof(req.uid));
++	memcpy(req.challenge, nanosic->auth_challenge, sizeof(req.challenge));
++	nanosic->auth_request_pending = false;
++
++	if (copy_to_user(buf, &req, sizeof(req)))
++		return -EFAULT;
++
++	return sizeof(req);
++}
++
++static ssize_t nanosic_auth_write(struct file *file, const char __user *buf,
++				  size_t count, loff_t *off)
++{
++	struct nanosic_wn8030 *nanosic = file->private_data;
++	u8 token[16];
++
++	if (count != sizeof(token))
++		return -EINVAL;
++
++	if (copy_from_user(token, buf, sizeof(token)))
++		return -EFAULT;
++
++	memcpy(nanosic->auth_token, token, sizeof(token));
++	complete(&nanosic->auth_token_ready);
++
++	return sizeof(token);
++}
++
++static const struct file_operations nanosic_auth_fops = {
++	.owner = THIS_MODULE,
++	.open = nanosic_auth_open,
++	.release = nanosic_auth_release,
++	.read = nanosic_auth_read,
++	.write = nanosic_auth_write,
++};
++
++static int nanosic_wn8030_probe(struct i2c_client *client)
++{
++	struct nanosic_wn8030 *nanosic;
++	int ret;
++
++	nanosic = devm_kzalloc(&client->dev, sizeof(*nanosic), GFP_KERNEL);
++	if (!nanosic)
++		return -ENOMEM;
++
++	nanosic->dev = &client->dev;
++	nanosic->client = client;
++	nanosic->variant = i2c_get_match_data(client);
++	if (!nanosic->variant)
++		return -ENODEV;
++
++	/* Hold the MCU in reset and asleep until it is powered, if pulsed. */
++	nanosic->reset_gpio = devm_gpiod_get(nanosic->dev, "reset",
++					     nanosic->variant->reset_ms ?
++					     GPIOD_OUT_HIGH : GPIOD_OUT_LOW);
++	if (IS_ERR(nanosic->reset_gpio))
++		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->reset_gpio),
++				     "failed to get reset gpio\n");
++
++	nanosic->status_gpio = devm_gpiod_get(nanosic->dev, "status", GPIOD_IN);
++	if (IS_ERR(nanosic->status_gpio))
++		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->status_gpio),
++				     "failed to get status gpio\n");
++
++	nanosic->sleep_gpio = devm_gpiod_get(nanosic->dev, "sleep",
++					     nanosic->variant->reset_ms ?
++					     GPIOD_OUT_HIGH : GPIOD_OUT_LOW);
++	if (IS_ERR(nanosic->sleep_gpio))
++		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->sleep_gpio),
++				     "failed to get sleep gpio\n");
++
++	for (u32 i = 0; i < ARRAY_SIZE(nanosic_wn8030_supply_names); i++)
++		nanosic->supplies[i].supply = nanosic_wn8030_supply_names[i];
++
++	ret = devm_regulator_bulk_get(nanosic->dev, ARRAY_SIZE(nanosic_wn8030_supply_names),
++				      nanosic->supplies);
++	if (ret) {
++		/*
++		 * The OEM uke DT uses dvdd/vdd. Keep the 1.8 V I/O rail first:
++		 * dvdd is the 1.8 V rail and vdd the 3.3 V MCU rail.
++		 */
++		nanosic->supplies[0].supply = "dvdd";
++		nanosic->supplies[1].supply = "vdd";
++		ret = devm_regulator_bulk_get(nanosic->dev,
++					      ARRAY_SIZE(nanosic_wn8030_supply_names),
++					      nanosic->supplies);
++	}
++	if (ret)
++		return dev_err_probe(nanosic->dev, ret, "failed to get regulators\n");
++
++	ret = nanosic_wn8030_power_on(nanosic);
++	if (ret)
++		return ret;
++
++	nanosic->regmap = devm_regmap_init_i2c(client, &nanosic_wn8030_regmap_config);
++	if (IS_ERR(nanosic->regmap)) {
++		ret = dev_err_probe(nanosic->dev, ret, "failed to init regmap\n");
++		goto err;
++	}
++
++	mutex_init(&nanosic->conn_mutex);
++
++	dev_set_drvdata(nanosic->dev, nanosic);
++	i2c_set_clientdata(client, nanosic);
++
++	INIT_DELAYED_WORK(&nanosic->wake_worker, nanosic_wn8030_wake_worker);
++	INIT_WORK(&nanosic->input_state_work, nanosic_wn8030_input_state_work);
++	nanosic->userspace_angle_enabled = true;
++	nanosic->input_enabled = true;
++	nanosic->hall_handler.event = nanosic_wn8030_hall_event;
++	nanosic->hall_handler.connect = nanosic_wn8030_hall_connect;
++	nanosic->hall_handler.disconnect = nanosic_wn8030_hall_disconnect;
++	nanosic->hall_handler.name = "nanosic-hall-state";
++	nanosic->hall_handler.id_table = nanosic_wn8030_hall_ids;
++	nanosic->hall_handler.private = nanosic;
++
++	init_waitqueue_head(&nanosic->auth_read_wq);
++	init_completion(&nanosic->auth_token_ready);
++	spin_lock_init(&nanosic->hinge_lock);
++	init_waitqueue_head(&nanosic->hinge_read_wq);
++	nanosic->hinge_sample.version = NANOSIC_HINGE_ABI_VERSION;
++	nanosic->hinge_sequence = 1;
++
++	nanosic->auth_open = false;
++	nanosic->auth_misc.minor = MISC_DYNAMIC_MINOR;
++	nanosic->auth_misc.name = "nanosic_auth";
++	nanosic->auth_misc.fops = &nanosic_auth_fops;
++	nanosic->auth_misc.parent = nanosic->dev;
++	ret = misc_register(&nanosic->auth_misc);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to register misc device\n");
++		goto err;
++	}
++
++	nanosic->hinge_misc.minor = MISC_DYNAMIC_MINOR;
++	nanosic->hinge_misc.name = "nanosic_hinge";
++	nanosic->hinge_misc.fops = &nanosic_hinge_fops;
++	nanosic->hinge_misc.parent = nanosic->dev;
++	nanosic->hinge_misc.groups = nanosic_hinge_groups;
++	ret = misc_register(&nanosic->hinge_misc);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to register hinge misc device\n");
++		goto err_auth_misc;
++	}
++
++	ret = nanosic_wn8030_check_boot_id(nanosic);
++	if (ret)
++		goto err_misc;
++
++	ret = nanosic_wn8030_get_boot_state(nanosic);
++	if (ret < 0)
++		goto err_misc;
++
++	if (ret) {
++		ret = dev_err_probe(nanosic->dev, -EINVAL, "unexpected initial bootloader state %d\n", ret);
++		goto err_misc;
++	}
++
++	ret = nanosic_wn8030_load_fw(nanosic);
++	if (ret)
++		goto err_misc;
++
++	nanosic->micmute_led.name = "nanosic::micmute";
++	nanosic->micmute_led.max_brightness = 1;
++	nanosic->micmute_led.brightness_set_blocking =
++		nanosic_wn8030_micmute_led_set;
++	ret = devm_led_classdev_register(nanosic->dev, &nanosic->micmute_led);
++	if (ret)
++		goto err_misc;
++
++	nanosic->kbd_backlight_led.name = "nanosic::kbd_backlight";
++	nanosic->kbd_backlight_led.max_brightness = 100;
++	nanosic->kbd_backlight_led.brightness_set_blocking =
++		nanosic_wn8030_kbd_backlight_set;
++	ret = devm_led_classdev_register(nanosic->dev, &nanosic->kbd_backlight_led);
++	if (ret)
++		goto err_micmute_led;
++
++	ret = input_register_handler(&nanosic->hall_handler);
++	if (ret) {
++		dev_err(nanosic->dev, "failed to register hall state handler\n");
++		goto err_kbd_backlight_led;
++	}
++
++	ret = devm_request_threaded_irq(&client->dev, client->irq,
++					NULL, nanosic_wn8030_handler,
++					IRQF_ONESHOT | IRQF_TRIGGER_RISING,
++					"nanosic_wn8030_irq", nanosic);
++	if (ret) {
++		ret = dev_err_probe(nanosic->dev, ret, "failed to request irq %d\n", client->irq);
++		goto err_input;
++	}
++
++	return 0;
++
++err_input:
++	input_unregister_handler(&nanosic->hall_handler);
++	cancel_work_sync(&nanosic->input_state_work);
++err_kbd_backlight_led:
++	devm_led_classdev_unregister(nanosic->dev, &nanosic->kbd_backlight_led);
++err_micmute_led:
++	devm_led_classdev_unregister(nanosic->dev, &nanosic->micmute_led);
++err_misc:
++	misc_deregister(&nanosic->hinge_misc);
++err_auth_misc:
++	misc_deregister(&nanosic->auth_misc);
++err:
++	nanosic_wn8030_power_off(nanosic);
++
++	return ret;
++}
++
++static void nanosic_wn8030_remove(struct i2c_client *client)
++{
++	struct nanosic_wn8030 *nanosic = i2c_get_clientdata(client);
++
++	devm_led_classdev_unregister(nanosic->dev, &nanosic->kbd_backlight_led);
++	devm_led_classdev_unregister(nanosic->dev, &nanosic->micmute_led);
++	input_unregister_handler(&nanosic->hall_handler);
++	cancel_work_sync(&nanosic->input_state_work);
++	disable_irq(nanosic->client->irq);
++	cancel_delayed_work_sync(&nanosic->wake_worker);
++
++	misc_deregister(&nanosic->hinge_misc);
++	misc_deregister(&nanosic->auth_misc);
++
++	if (nanosic->hid_keyboard)
++		hid_destroy_device(nanosic->hid_keyboard);
++	if (nanosic->hid_touchpad)
++		hid_destroy_device(nanosic->hid_touchpad);
++	nanosic_wn8030_power_off(nanosic);
++}
++
++static int nanosic_wn8030_resume(struct device *dev)
++{
++	struct nanosic_wn8030 *nanosic = dev_get_drvdata(dev);
++	int ret;
++
++	enable_irq(nanosic->client->irq);
++
++	gpiod_set_value_cansleep(nanosic->sleep_gpio, 0);
++	msleep(25);
++
++	if (READ_ONCE(nanosic->suspended)) {
++		dev_warn(dev, "timeout waiting for chip resume. Reseting chip...\n");
++		gpiod_set_value_cansleep(nanosic->reset_gpio, 1);
++		msleep(nanosic->variant->reset_ms ?: 10);
++		gpiod_set_value_cansleep(nanosic->reset_gpio, 0);
++		msleep(nanosic->variant->boot_ms);
++		WRITE_ONCE(nanosic->suspended, false);
++		ret = nanosic_wn8030_load_fw(nanosic);
++		if (ret)
++			return ret;
++	}
++
++	/* Wake up keyboard after MCU exits sleep */
++	nanosic_wn8030_set_kb_power(nanosic, true);
++	if (READ_ONCE(nanosic->keyboard_attached))
++		schedule_delayed_work(&nanosic->wake_worker, msecs_to_jiffies(12000));
++	schedule_work(&nanosic->input_state_work);
++
++	return 0;
++}
++
++static int nanosic_wn8030_suspend(struct device *dev)
++{
++	struct nanosic_wn8030 *nanosic = dev_get_drvdata(dev);
++
++	WRITE_ONCE(nanosic->suspended, true);
++	disable_irq(nanosic->client->irq);
++	cancel_delayed_work_sync(&nanosic->wake_worker);
++	cancel_work_sync(&nanosic->input_state_work);
++
++	gpiod_set_value_cansleep(nanosic->sleep_gpio, 1);
++	msleep(10);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(nanosic_wn8030_pm_ops, nanosic_wn8030_suspend, nanosic_wn8030_resume);
++
++static const struct nanosic_wn8030_variant nanosic_wn8030_sheng = {
++	.kbd_rdesc = hid_keyboard_descriptor,
++	.kbd_rsize = sizeof(hid_keyboard_descriptor),
++	.tp_rdesc = hid_touchpad_descriptor,
++	.tp_rsize = sizeof(hid_touchpad_descriptor),
++	.cmd_reg = WN8030_BL_REG,
++	.consumer_len = 3,
++	.touchpad_len = 21,
++	.caps_led_mask = 0xff,
++	.boot_ms = 20, /* On Pad 6S Pro we only wait for WN8030 bootrom start */
++};
++
++/*
++ * Xiaomi Pad 7 (uke): same WN8030 protocol as the 6S Pro, with the OEM
++ * qupv3_se3 wiring and the three-contact touchpad report.
++ */
++static const struct nanosic_wn8030_variant nanosic_wn8030_uke = {
++	.kbd_rdesc = hid_keyboard_descriptor,
++	.kbd_rsize = sizeof(hid_keyboard_descriptor),
++	.tp_rdesc = hid_touchpad_descriptor,
++	.tp_rsize = sizeof(hid_touchpad_descriptor),
++	.cmd_reg = WN8030_BL_REG,
++	.consumer_len = 3,
++	.touchpad_len = 21,
++	.caps_led_mask = 0xff,
++	/* The OEM cover may already be powered when we probe; pulse reset. */
++	.reset_ms = 2,
++	.boot_ms = 50,
++	.wake_ms = 20,
++};
++
++/*
++ * Xiaomi Pad 8 Pro: reports come packed in one read frame, runtime commands
++ * are addressed with the device address byte, and the MCU gets a reset
++ * pulse and half a second for its bootrom before it is woken up.
++ */
++static const struct nanosic_wn8030_variant nanosic_wn8030_piano = {
++	.kbd_rdesc = piano_keyboard_descriptor,
++	.kbd_rsize = sizeof(piano_keyboard_descriptor),
++	.tp_rdesc = piano_touchpad_descriptor,
++	.tp_rsize = sizeof(piano_touchpad_descriptor),
++	.cmd_reg = 0x4c,
++	.consumer_len = 5,
++	.touchpad_len = 27,
++	.caps_led_mask = BIT(1),
++	.packed_reports = true,
++	.reset_ms = 2,
++	.boot_ms = 500,
++	.wake_ms = 50,
++	.bl_write_ms = 3,
++};
++
++static const struct of_device_id __maybe_unused nanosic_wn8030_of_match[] = {
++	{ .compatible = "nanosic,wn8030-uke", .data = &nanosic_wn8030_uke },
++	{ .compatible = "xiaomi,uke-wn8030", .data = &nanosic_wn8030_uke },
++	{ .compatible = "nanosic,wn8030-sheng", .data = &nanosic_wn8030_sheng },
++	{ .compatible = "nanosic,wn8030-piano", .data = &nanosic_wn8030_piano },
++	/* OEM uke fragment and older revisions of the uke DT */
++	{ .compatible = "nanosic,wn8030", .data = &nanosic_wn8030_uke },
++	{ .compatible = "nanosic,803", .data = &nanosic_wn8030_uke },
++	{ },
++};
++MODULE_DEVICE_TABLE(of, nanosic_wn8030_of_match);
++
++static struct i2c_driver nanosic_wn8030_driver = {
++	.driver	= {
++		.name = "nanosic_wn8030",
++		.of_match_table = of_match_ptr(nanosic_wn8030_of_match),
++		.pm = pm_sleep_ptr(&nanosic_wn8030_pm_ops),
++	},
++	.probe = nanosic_wn8030_probe,
++	.remove = nanosic_wn8030_remove,
++};
++
++module_i2c_driver(nanosic_wn8030_driver);
++
++MODULE_AUTHOR("map220v <map220v300@gmail.com>");
++MODULE_DESCRIPTION("HID driver for Nanosic WN8030 keyboard MCU");
++MODULE_LICENSE("GPL v2");
+diff --git a/firmware/nanosic/MCU_Upgrade.bin b/firmware/nanosic/MCU_Upgrade.bin
+new file mode 100644
+index 0000000000000000000000000000000000000000..cec99c93b6593659387eda71ea34be96b547d3ea
+GIT binary patch
+literal 82740
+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
+JMKct@{|B^+DVzWR
+
+literal 0
+HcmV?d00001
+
+diff --git a/include/uapi/linux/nanosic_hinge.h b/include/uapi/linux/nanosic_hinge.h
+new file mode 100644
+index 0000000..be64a87
+--- /dev/null
++++ b/include/uapi/linux/nanosic_hinge.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_NANOSIC_HINGE_H
++#define _UAPI_LINUX_NANOSIC_HINGE_H
++
++#include <linux/types.h>
++
++#define NANOSIC_HINGE_ABI_VERSION	1
++
++#define NANOSIC_HINGE_SAMPLE_ATTACHED	(1U << 0)
++#define NANOSIC_HINGE_SAMPLE_VALID	(1U << 1)
++
++#define NANOSIC_HINGE_CONTROL_ENABLE	(1U << 0)
++
++struct nanosic_hinge_sample {
++	__u16 version;
++	__u16 flags;
++	__s16 x;
++	__s16 y;
++	__s16 z;
++	__s16 reserved;
++};
++
++struct nanosic_hinge_control {
++	__u16 version;
++	__u16 flags;
++};
++
++#endif /* _UAPI_LINUX_NANOSIC_HINGE_H */
