@@ -23,7 +23,7 @@ jobs:
           dnf -y install rpm-build rpmdevtools dnf-plugins-core git curl tar xz gzip jq gnupg2 \
             bash bc bison flex clang llvm lld make gcc gcc-c++ perl compiler-rt \
             libasan libubsan elfutils-libelf-devel openssl-devel openssl ncurses-devel \
-            pkgconfig(libsystemd) alsa-topology-utils alsa-lib-devel alsa-utils dt-schema \
+            "pkgconfig(libsystemd)" alsa-topology-utils alsa-lib-devel alsa-utils dt-schema \
             rsync zstd kmod dtc libfdt-devel python3 dracut systemd systemd-udev util-linux \
             coreutils grep sed findutils binutils ripgrep cpio f2fs-tools nodejs
           rpmdev-setuptree
