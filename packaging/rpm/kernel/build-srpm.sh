@@ -72,6 +72,7 @@ install -m644 \
     "$assets/inputs/uke-rtc-counter-boot73546.tar.xz" \
     "$assets/inputs/nanosic-MCU_Upgrade.bin" \
     "$assets/inputs/nanosic-keyboard.patch" \
+    "$assets/inputs/nanosic-keyboard-kconfig.patch" \
     "$work/SOURCES/"
 bash "$root/tests/contracts/check-source-layout.sh" "$work/SOURCES"
 read -r version revision release < <(bash "$version_script" \
