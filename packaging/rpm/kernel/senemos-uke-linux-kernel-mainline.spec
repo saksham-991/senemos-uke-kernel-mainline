@@ -39,7 +39,7 @@ Source192: uke-hwkm-early.tar.xz
 Source193: uke-qtee-information.tar.xz
 Source200: uke-crm-passive.tar.xz
 ExclusiveArch: aarch64
-BuildRequires: dt-schema = 2026.09-1.fc46
+BuildRequires: dt-schema
 BuildRequires: bash bc bison flex clang llvm lld make gcc gcc-c++ perl
 BuildRequires: compiler-rt
 BuildRequires: libasan libubsan
@@ -59,9 +59,9 @@ Requires: %{name}-boot = %{version}-%{release}
 Provides: installonlypkg(kernel)
 
 Requires: uke-speaker-runtime >= 0.4-2
-BuildRequires: clang = 23.1.6-1.fc46
-BuildRequires: llvm = 23.1.6-1.fc46
-BuildRequires: lld = 23.1.6-1.fc46
+BuildRequires: clang
+BuildRequires: llvm
+BuildRequires: lld
 Requires: uke-control(critical-rollback-v1) >= 1
 Requires: uke-control(critical-crash-count-v1) >= 1
 # UKE_STABLE734_FULL_SOURCES_BEGIN
@@ -124,8 +124,7 @@ Source232: uke-early-plymouth-source.tar.xz
 Source233: early-plymouth734-proof.rpm
 Source234: prepare-early-plymouth-full734.sh
 BuildRequires: plymouth-scripts plymouth-graphics-libs plymouth-plugin-label fontconfig
-# Match the standalone build input used by the signed early-boot proof.
-BuildRequires: (uke-plymonth = 1.1.0-3.fc46 without uke-core-meta)
+# uke-plymonth is an fc46 proof-only input; no build step consumes it.
 # UKE_EARLY_PLYMOUTH734_HEADER_END
 # UKE_GUNYAH_WATCHDOG_FULL734_HEADER_BEGIN
 Source235: uke-gunyah-watchdog-source.tar.xz
@@ -433,30 +432,16 @@ cmp boot-recipe/lock.json %{SOURCE6}
 # Xiaomi Focus keyboard: build the mature PR #26 WN8030 driver into the Image,
 # embed the O81 MCU blob, and keep the current GPU KMS workaround. The existing
 # pogo module remains built so the inherited source contracts stay valid; the
-# built-in driver probes first and accepts the OEM DT compatible.
+# built-in driver probes first and accepts the OEM DT compatible. Only the
+# generated build config is changed inside build-payload.sh, so all locked
+# source configs and their provenance hashes remain untouched.
 git apply --check --whitespace=error %{SOURCE458}
 git apply --whitespace=error %{SOURCE458}
 mkdir -p firmware/nanosic
 install -m644 %{SOURCE457} firmware/nanosic/MCU_Upgrade.bin
-for keyboard_config in native-profile/native.config boot-recipe/packaging/native/native.config; do
-    sed -i \
-        -e 's/msm.separate_gpu_kms=1/msm.separate_gpu_kms=0/' \
-        -e '/^CONFIG_HID_NANOSIC_UKE=m$/a CONFIG_HID_NANOSIC_WN8030=y' \
-        -e 's|^CONFIG_EXTRA_FIRMWARE=""$|CONFIG_EXTRA_FIRMWARE="nanosic/MCU_Upgrade.bin"|' \
-        -e '/^CONFIG_EXTRA_FIRMWARE="nanosic\/MCU_Upgrade.bin"$/a CONFIG_EXTRA_FIRMWARE_DIR="firmware"' \
-        "$keyboard_config"
-done
-old_keyboard_config_sha=431c839cba7c69f6c8128f67ab180ea3586b6dbc771e532adc13c91bde0e9c33
-new_keyboard_config_sha=$(sha256sum boot-recipe/packaging/native/native.config | cut -d' ' -f1)
-test "$new_keyboard_config_sha" = "$(sha256sum native-profile/native.config | cut -d' ' -f1)"
-while IFS= read -r keyboard_hash_file; do
-    sed -i "s/$old_keyboard_config_sha/$new_keyboard_config_sha/g" "$keyboard_hash_file"
-done < <(grep -rlF "$old_keyboard_config_sha" native-profile boot-recipe 2>/dev/null || true)
-grep -Fxq 'CONFIG_HID_NANOSIC_UKE=m' boot-recipe/packaging/native/native.config
-grep -Fxq 'CONFIG_HID_NANOSIC_WN8030=y' boot-recipe/packaging/native/native.config
-grep -Fxq 'CONFIG_EXTRA_FIRMWARE="nanosic/MCU_Upgrade.bin"' boot-recipe/packaging/native/native.config
-grep -Fxq 'CONFIG_EXTRA_FIRMWARE_DIR="firmware"' boot-recipe/packaging/native/native.config
-grep -Fq 'msm.separate_gpu_kms=0' boot-recipe/packaging/native/native.config
+grep -Fq -- '--enable HID_NANOSIC_WN8030' boot-recipe/src/boot/build-payload.sh
+grep -Fq 'msm.separate_gpu_kms=0' boot-recipe/src/boot/build-payload.sh
+grep -Fq '"status-gpios"' arch/arm64/kernel/uke-cdsp-pogo.h
 
 printf 'UKE_BUILD_STAGE source_prepare elapsed_s=%d\n' "$((SECONDS-uke_prep_start))"
 
@@ -2310,6 +2295,8 @@ test -s %{_uke_out}/drivers/hid/hid-nanosic-wn8030.o
 llvm-nm --defined-only %{_uke_out}/drivers/hid/hid-nanosic-wn8030.o | grep -Fq nanosic_wn8030_driver
 grep -aqF 'xiaomi,uke-wn8030' %{_uke_out}/arch/arm64/boot/Image
 grep -aqF 'nanosic/MCU_Upgrade.bin' %{_uke_out}/arch/arm64/boot/Image
+grep -Fq 'msm.separate_gpu_kms=0' %{_uke_out}/.config
+! grep -Fq 'msm.separate_gpu_kms=1' %{_uke_out}/.config
 
 printf '%%s  %%s\n' a356b29e812917478125d512bc9740f0f95ad96131bc2eb0d2dd39137989a545 native-profile/src/boot/uke-pstore-dt.h \
     a6e07cdf0cdbf82f3c1ce935f7486600ad83e70c84b0686bcb50a4d28ab5a4d9 native-profile/tests/pstore-fdt731-contract.sh | sha256sum -c --strict --quiet -

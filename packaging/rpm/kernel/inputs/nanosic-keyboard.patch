@@ -34,6 +34,24 @@ index 1151815..9a993f7 100644
  	if (ret)
  		return ret;
  	ret = fdt_setprop_string(fdt, node, "firmware-name", "qcom/uke/nanosic/MCU_Upgrade.bin");
+diff --git a/boot-recipe/src/boot/build-payload.sh b/boot-recipe/src/boot/build-payload.sh
+index 0b7dc53..db92f27 100644
+--- a/boot-recipe/src/boot/build-payload.sh
++++ b/boot-recipe/src/boot/build-payload.sh
+@@ -38,6 +38,13 @@ ExecStart=
+ ExecStart=/usr/libexec/uke-offline-switch-root
+ UNIT
+ cp "$here/../../packaging/native/native.config" "$out/.config"
++# Xiaomi Focus keyboard: keep the mature PR #26 driver built into Image and
++# embed its MCU blob. Modify only the generated build config so all locked
++# source configs and their provenance hashes remain untouched.
++bash "$kernel/scripts/config" --file "$out/.config" --enable HID_NANOSIC_WN8030
++bash "$kernel/scripts/config" --file "$out/.config" --set-str EXTRA_FIRMWARE "nanosic/MCU_Upgrade.bin"
++bash "$kernel/scripts/config" --file "$out/.config" --set-str EXTRA_FIRMWARE_DIR "firmware"
++sed -i 's/msm.separate_gpu_kms=1/msm.separate_gpu_kms=0/' "$out/.config"
+ bash "$kernel/native-profile/packaging/native/prepare-storage-config-full733.sh" "$kernel" "$out" seed
+ bash "$kernel/native-profile/packaging/native/prepare-livepatch-full734.sh" "$kernel" "$out"
+ usb_profile=$(cat "$kernel/native-generated/usb-profile")
 diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
 index edcbc29..a2770ae 100644
 --- a/drivers/hid/Kconfig

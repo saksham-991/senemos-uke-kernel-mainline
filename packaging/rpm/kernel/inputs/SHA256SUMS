@@ -39,5 +39,5 @@ df46ad746cb2b65715570760dea24c8ea455fa7739f4087ac50158ac92befd71  ./uke-pmic-gli
 5842896f227e28660f4dcfa3bc695b7b86b2e6b30a943970ca05d19bb4e540dc  ./uke-resident-keymaster-73540.tar.xz
 bf7bb3394c5a781ce93625ebb958e82bddcac684c7f3030d128da520f4d78249  ./uke-rtc-counter-boot73546.tar.xz
 3f2e2c53abdd1a12819cb2886950929067181bc2fa1ef87b1ee3f68f0c9f08c0  ./uke-usb-dp-stability73531.tar.xz
-8089d5d9e6f0b5049b33a80964c89f2808a1c7d460fcdefded3c77799b862000  ./nanosic-keyboard.patch
+76f7cd1a14fd961e93ab56eb241859db6eda6f4d66241890f7a120242520237a  ./nanosic-keyboard.patch
 b17fa938cf5613dfa550179d6fc40cfbaa831d534a16a22282e2904e845fa7c4  ./nanosic-MCU_Upgrade.bin
