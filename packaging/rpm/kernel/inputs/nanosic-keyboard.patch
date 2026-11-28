@@ -52,22 +52,6 @@ index 0b7dc53..db92f27 100644
  bash "$kernel/native-profile/packaging/native/prepare-storage-config-full733.sh" "$kernel" "$out" seed
  bash "$kernel/native-profile/packaging/native/prepare-livepatch-full734.sh" "$kernel" "$out"
  usb_profile=$(cat "$kernel/native-generated/usb-profile")
-diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
-index edcbc29..a2770ae 100644
---- a/drivers/hid/Kconfig
-+++ b/drivers/hid/Kconfig
-@@ -1552,3 +1552,11 @@ config HID_NANOSIC_UKE
-       attachment, LED and sleep support. Requires the exact local Uke MCU
-       image. Authentication tokens require a trusted userspace provider.
-       Physical accessory compatibility remains under qualification.
-+
-+config HID_NANOSIC_WN8030
-+	tristate "Nanosic WN8030 keyboard MCU"
-+	depends on OF && PM && HIDRAW && I2C && GPIOLIB && LEDS_CLASS
-+	select REGMAP_I2C
-+	help
-+	  Say Y here if you want to enable support for the Nanosic WN8030 MCU
-+	  used as keyboard controller in devices such as Xiaomi Focus Keyboard.
 diff --git a/drivers/hid/Makefile b/drivers/hid/Makefile
 index 6f8b405..106e475 100644
 --- a/drivers/hid/Makefile

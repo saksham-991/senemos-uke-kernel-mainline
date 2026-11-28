@@ -262,6 +262,7 @@ Source455: uke-fixed-dsi-depth73545.tar.xz
 Source456: uke-rtc-counter-boot73546.tar.xz
 Source457: nanosic-MCU_Upgrade.bin
 Source458: nanosic-keyboard.patch
+Source459: nanosic-keyboard-kconfig.patch
 
 %description
 Source-built kernel with the reviewed O82 native display profile.
@@ -433,8 +434,9 @@ cmp boot-recipe/lock.json %{SOURCE6}
 # embed the O81 MCU blob, and keep the current GPU KMS workaround. The existing
 # pogo module remains built so the inherited source contracts stay valid; the
 # built-in driver probes first and accepts the OEM DT compatible. Only the
-# generated build config is changed inside build-payload.sh, so all locked
-# source configs and their provenance hashes remain untouched.
+# generated build config is changed inside build-payload.sh; its Kconfig symbol
+# is applied after the sealed historical config guards, so all locked source
+# configs and their provenance hashes remain untouched.
 git apply --check --whitespace=error %{SOURCE458}
 git apply --whitespace=error %{SOURCE458}
 mkdir -p firmware/nanosic
@@ -625,6 +627,10 @@ git apply --reverse --whitespace=error "$toolchain_assets/cdsp-pogo-accept-fedor
 sha256sum -c --strict "$toolchain_assets/before.sha256"
 bash native-profile/tests/governor-config-contract.sh "$ref/.config" native-generated/nfc-cdsp-reference/.config
 sha256sum "$ref/.config" "$ref/historical.config" > "$ref/historical-inputs.sha256"
+# Add the WN8030 Kconfig symbol only after the sealed historical olddefconfig
+# guards have run, so their source configs and provenance stay byte-identical.
+git apply --check --whitespace=error %{SOURCE459}
+git apply --whitespace=error %{SOURCE459}
 bash native-profile/packaging/native/prepare-memory-manager733.sh "$PWD" %{_uke_out}
 bash native-profile/packaging/native/check-dual-light-delivery733.sh "$PWD" %{_uke_out} prepared
 export ARCH=arm64 LLVM=1 LLVM_IAS=1

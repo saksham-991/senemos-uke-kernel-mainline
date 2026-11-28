@@ -1,0 +1,16 @@
+diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
+index edcbc29..a2770ae 100644
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -1552,3 +1552,11 @@ config HID_NANOSIC_UKE
+       attachment, LED and sleep support. Requires the exact local Uke MCU
+       image. Authentication tokens require a trusted userspace provider.
+       Physical accessory compatibility remains under qualification.
++
++config HID_NANOSIC_WN8030
++	tristate "Nanosic WN8030 keyboard MCU"
++	depends on OF && PM && HIDRAW && I2C && GPIOLIB && LEDS_CLASS
++	select REGMAP_I2C
++	help
++	  Say Y here if you want to enable support for the Nanosic WN8030 MCU
++	  used as keyboard controller in devices such as Xiaomi Focus Keyboard.
