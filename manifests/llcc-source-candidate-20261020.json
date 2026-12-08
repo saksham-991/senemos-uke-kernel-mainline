@@ -29,11 +29,11 @@
     },
     {
       "path": "packaging/native/native.config",
-      "sha256": "c2507f82fbbc127c264ddf006b6e017b165ca839cefec2860f95acd178b22c6e"
+      "sha256": "f766c941f6489a606fde85705e2f87bf6574747de80395afae9f1d50e6a2451b"
     },
     {
       "path": "packaging/native/prepare.sh",
-      "sha256": "d3d20c50d6e81372c2cc34a550b06e8080b0c7fe62e7e6b98650eaa838ddfd91"
+      "sha256": "672b733794331600620f3ce4f99eadf76d948572040ff43a386ec7e0322df860"
     },
     {
       "path": "patches/boot/0014-uke-ufs-mcq-resources.patch",
@@ -285,7 +285,7 @@
     },
     {
       "path": "src/boot/uke-abl.c",
-      "sha256": "6af8bc60aa4602a5820181d2b47b8e9daebbe0ce0d29b0fba277216e49e94ec1"
+      "sha256": "df39d10b6c3a53dd482e733694d71f8e838f61c65e2fb6ceb41e1ae832a94aeb"
     },
     {
       "path": "src/boot/uke-bwmon.h",
