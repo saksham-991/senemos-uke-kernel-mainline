@@ -1,4 +1,4 @@
-From: Uke Linux maintainers <75160848+MCC45TR@users.noreply.github.com>
+From: Saksham <saksham-991@users.noreply.github.com>
 Subject: [PATCH] regulator: admit Uke camera power rails
 
 The rear OV13B10 and front OV08D10 sensors require three additional
@@ -6,8 +6,12 @@ power rails not previously admitted by the RPMH regulator driver:
 ldob20 (cam_vio 1.8V, shared DOVDD), ldoe6 (rear cam_vdig 1.2V),
 and ldoc3 (front cam_vdig 1.2V). Extend the allow-list accordingly.
 
+NOTE (2026-12-09 audit): this patch is intentionally NOT in series
+(patch_count := 127) and not applied by any build. It is kept here as
+work-in-progress pending on-hardware validation of the camera stack;
+wire it into series + manifest together with 0129 only after that.
+
 diff --git a/drivers/regulator/qcom-rpmh-regulator-uke.c b/drivers/regulator/qcom-rpmh-regulator-uke.c
-index abcdef0..1234567 100644
 --- a/drivers/regulator/qcom-rpmh-regulator-uke.c
 +++ b/drivers/regulator/qcom-rpmh-regulator-uke.c
 @@ -2014,6 +2014,9 @@

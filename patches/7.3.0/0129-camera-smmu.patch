@@ -1,7 +1,19 @@
-# SMMU IFE context for camera on Uke
-# Camera IFE stream <0x800 mask 0x20>: fwspec id = sid | mask << 16 = 0x200800
-# ACTLR: 0x800/mask 0x20 -> 0x1 (CMTLB)
+From: Saksham <saksham-991@users.noreply.github.com>
+Subject: [PATCH] iommu: admit Uke camera IFE stream in boot SMMU scope
 
+Camera IFE stream <0x800 mask 0x20>: fwspec id = sid | mask << 16 = 0x200800
+ACTLR: 0x800/mask 0x20 -> 0x1 (CMTLB), applied at context init in
+uke-display-smmu.c (see second hunk).
+
+NOTE (2026-12-09 audit): this patch is intentionally NOT in series
+(patch_count := 127) and not applied by any build. It is kept here as
+work-in-progress pending on-hardware validation of the camera stack;
+wire it into series + manifest together with 0128 only after that.
+The UKE_CAMERA_IFE_SID macro is defined in uke-display-smmu.c, a
+different translation unit, so the arm-smmu-qcom.c hunk below uses the
+literal value 0x200800 to stay self-contained.
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
 @@ -845,10 +845,15 @@
@@ -11,18 +23,19 @@
 -       sid == 0x401007 || sid == 0x1067 || sid == 0x1087) &&
 +       sid == 0x401007 || sid == 0x1067 || sid == 0x1087 ||
 +       /* camera IFE <0x800 mask 0x20> (camss); ACTLR applied in qcom_uke_display_init_context() */
-+       sid == UKE_CAMERA_IFE_SID) &&
++       sid == 0x200800 /* UKE_CAMERA_IFE_SID */) &&
        of_device_is_compatible(smmu->dev->of_node, "qcom,sm7675-boot-smmu")))
         return dev_err_probe(dev, -EOPNOTSUPP, "outside Uke boot SMMU scope\n");
 -   /* None of these streams has an ACTLR override in OEM Cliffs DT. */
 +   /* The camera IFE has one (0x800/0x20 -> 0x1, CMTLB): applied at context init, not a reason to refuse. */
-+   if (sid == UKE_CAMERA_IFE_SID)
++   if (sid == 0x200800 /* UKE_CAMERA_IFE_SID */)
 +       continue;
 +   /* None of the other streams has an ACTLR override in OEM Cliffs DT. */
    for (j = 0; actlr && j < len / sizeof(u32); j += 3)
        if (!((FIELD_GET(ARM_SMMU_SMR_ID, sid) ^ be32_to_cpu(actlr[j])) &
              ~be32_to_cpu(actlr[j + 1])))
 
+diff --git a/drivers/iommu/arm/arm-smmu/uke-display-smmu.c b/drivers/iommu/arm/arm-smmu/uke-display-smmu.c
 --- a/drivers/iommu/arm/arm-smmu/uke-display-smmu.c
 +++ b/drivers/iommu/arm/arm-smmu/uke-display-smmu.c
 @@ -94,6 +94,26 @@
