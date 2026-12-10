@@ -1,0 +1,52 @@
+From: Uke platform maintainers
+Subject: [PATCH] remoteproc: qcom: describe the exact Cliffs CDSP PAS
+
+The Uke OEM CDSP is a separate protected remote processor at 0x32300000
+with PAS 18, DTB PAS 0x25, its own crash-reason SMEM item, minidump and
+sysmon identity. The inspected OEM node carries CX/MX/NSP supplies, the
+XO clock, wdog/fatal/handover/ready/stop-ack interrupts, stop SMEM state
+and the CDSP plus CDSP-DTB firmware carveouts, so reuse the checked
+Cliffs proxy-regulator path and the existing CDSP PAS identity.
+
+The NSP rail is the DSP core supply, so the proxy count is three and every
+rail is voted and released through the existing per-rail ledger. Start
+CDSP from the root filesystem where its signed OEM firmware is installed;
+the early initramfs deliberately excludes PAS. Recovery stays enabled.
+This describes the remote processor only: FastRPC context banks,
+protection-domain names and NSP memory assignment are separate pieces and
+are not inferred here.
+
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -1865,6 +1865,23 @@
+ 	.smem_host_id = 2,
+ };
+ 
++static const struct qcom_pas_data cliffs_cdsp_resource = {
++	.crash_reason_smem = 601,
++	.firmware_name = "cdsp.mdt",
++	.dtb_firmware_name = "cdsp_dtb.mdt",
++	.pas_id = 18,
++	.dtb_pas_id = 0x25,
++	.minidump_id = 7,
++	.auto_boot = true,
++	.proxy_regulator_level = RPMH_REGULATOR_LEVEL_TURBO,
++	.proxy_regulator_count = 3,
++	.load_state = "cdsp",
++	.ssr_name = "cdsp",
++	.sysmon_name = "cdsp",
++	.ssctl_id = 0x17,
++	.smem_host_id = 5,
++};
++
+ static const struct qcom_pas_data cliffs_wpss_resource = {
+ 	.crash_reason_smem = 626,
+ 	.firmware_name = "qca6750/wpss.mdt",
+@@ -2074,6 +2091,7 @@
+ };
+ 
+ static const struct of_device_id qcom_pas_of_match[] = {
++	{ .compatible = "qcom,cliffs-cdsp-pas", .data = &cliffs_cdsp_resource },
+ 	{ .compatible = "qcom,cliffs-adsp-pas", .data = &cliffs_adsp_resource },
+ 	{ .compatible = "qcom,cliffs-wpss-pas", .data = &cliffs_wpss_resource },
+ 	{ .compatible = "qcom,eliza-adsp-pas", .data = &sm8550_adsp_resource },
