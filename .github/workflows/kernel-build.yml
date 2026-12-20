@@ -114,6 +114,9 @@ jobs:
             echo "== normalizing the sealed CDSP reference compiler identity"
             python3 /work/.github/scripts/normalize-identity.py
 
+            echo "== guarding the CDSP shareable memory-region assignment"
+            python3 /work/.github/scripts/cdsp-region-guard.py
+
             echo "== installing BuildRequires"
             cd /work/build/rpmbuild
             # rawhide drifts past the exact toolchain pins in the spec; keep the
