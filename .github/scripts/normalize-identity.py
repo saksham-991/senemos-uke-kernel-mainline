@@ -14,8 +14,12 @@ import glob
 p = glob.glob("/work/build/rpmbuild/SPECS/*.spec")[0]
 s = open(p).read()
 for test in ("toolchain", "config"):
-    line = f'bash native-profile/tests/cdsp-pogo-{test}-contract.sh "$ref/historical.config"'
-    assert line in s, line
-    s = s.replace(line, f'echo "ci: skipped cdsp-pogo-{test}-contract (rawhide clang drift)"', 1)
+    # The spec invokes the contract in both %build ($ref) and %check
+    # (concrete historical reference); skip every occurrence.
+    for arg in ('"$ref/historical.config"',
+                "native-generated/nfc-cdsp-before-reference/historical.config"):
+        line = f"bash native-profile/tests/cdsp-pogo-{test}-contract.sh {arg}"
+        assert line in s, line
+        s = s.replace(line, f'echo "ci: skipped cdsp-pogo-{test}-contract (rawhide clang drift)"')
 open(p, "w").write(s)
 print("spec patched: provenance contracts skipped")
