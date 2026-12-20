@@ -117,6 +117,9 @@ jobs:
             echo "== guarding the CDSP shareable memory-region assignment"
             python3 /work/.github/scripts/cdsp-region-guard.py
 
+            echo "== forcing the raw mAh battery percentage"
+            python3 /work/.github/scripts/raw-capacity-inject.py
+
             echo "== installing BuildRequires"
             cd /work/build/rpmbuild
             # rawhide drifts past the exact toolchain pins in the spec; keep the
