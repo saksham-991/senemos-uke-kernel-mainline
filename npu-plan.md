@@ -22,6 +22,11 @@ Never stall; build in the cloud, never heavy-compile on the tablet.
 - Success artifact: senemos-uke-kernel-rpms-<run_id>.
 
 ## Flash procedure (verified)
+- Current running kernel: 7.3.5-46 from boot_a (2026-12-21); boot_a sha256
+  80a01da18b06c148d84783e72706823ec3b9cfaac3fbf4d115fe0e3e2870b7eb.
+- Slot metadata is invisible from Linux: misc/BCB is empty and the GPT attrs on
+  /dev/sde are Qualcomm A/B flags, not Linux-readable slot state; the user
+  selected boot_a manually in the bootloader.
 - boot_a = /dev/sde11, 100663296 B: ANDROID! v4, kernel-only, cmdline
   "senemos.root=userdata selinux=0 systemd.mask=plasma-setup.service", unsigned AVB
   hash footer (Algorithm NONE) => AVB not enforced; boots today.
@@ -32,6 +37,7 @@ Never stall; build in the cloud, never heavy-compile on the tablet.
   irrelevant - Algorithm NONE, unlocked device, never verified).
 - Install+flash helper: ~/npu-helpers/install-npu-kernel.sh <rpm-dir>
   (rpm -i so 7.3.1-107 is never erased, rebuilds, dd to boot_a, readback verify).
+- Helper set: ~/npu-helpers/{rebuild-boot.sh,install-npu-kernel.sh,htp-smoke-test.sh}.
 - No initrd needed: vendor_boot holds Android's vendor ramdisk; /boot is empty;
   Fedora kernel mounts userdata directly. Only boot_a is flashed.
 - Recovery: fastboot flash boot_a ~/uke-backup/kernel-chain/boot_a.img
@@ -52,7 +58,10 @@ Never stall; build in the cloud, never heavy-compile on the tablet.
   /etc/modules-load.d/uke-dma-heap.conf (system_heap).
 - Live DT fastrpc: 12 compute-cb children labelled cdsprpc-smd (5 adsprpc-smd);
   /dev/fastrpc-cdsp appears once CDSP runs and its rpmsg channels probe.
-- Currently only /dev/fastrpc-adsp exists; cdsp remoteproc absent on 7.3.1-107.
+- On 7.3.5-46 CDSP boots: /sys/class/remoteproc/remoteproc2 (cdsp) running;
+  /dev/fastrpc-cdsp and /dev/fastrpc-cdsp-secure appeared with the new kernel.
+  Firmware qcom/uke/cdsp loaded from /lib/firmware/qcom/uke/cdsp.
+- On 7.3.1-107 CDSP was absent (only /dev/fastrpc-adsp existed).
 
 ## HTP runtime
 - ~/npu-runtime/llama-b13548 (libggml-hexagon, libggml-htp-v73, libcdsprpc.so ->
@@ -62,7 +71,31 @@ Never stall; build in the cloud, never heavy-compile on the tablet.
   env: GGML_HEXAGON_FA_SELECT=1 GGML_HEXAGON_OPPOLL=0 GGML_HEXAGON_OPQUEUE=32
        GGML_HEXAGON_POWER_MODE=burst
   llama-server --device HTP0 -ngl 99
-- Current failure on old kernel: session open error 0x72 (_dom=cdsp, no CDSP device).
+- RESOLVED: Qwen3-1.7B RUNS ON HTP0: generation 34.8 t/s, prompt 133.7 t/s
+  (llama-cli, -ngl 99, all layers).
+- Root fix for FastRPC 0x80000600: the CDSP firmware loads its shell by relative
+  name through the host search path. Copying fastrpc_shell_unsigned_3 (+
+  fastrpc_shell_3) from the Android dsp_a partition to the canonical
+  /usr/lib/dsp/cdsp and setting ADSP_LIBRARY_PATH=/usr/lib/dsp/cdsp works.
+  Firmware and shell are the same build CDSP.HT.3.0-00875.4-LANAI-1 (confirmed
+  by version strings). /usr/lib/dsp/cdsp is on the persistent rootfs.
+- Working command: cd ~/npu-runtime/llama-b13548 &&
+  ADSP_LIBRARY_PATH=/usr/lib/dsp/cdsp:$PWD/lib LD_LIBRARY_PATH=$PWD/lib
+  GGML_HEXAGON_FA_SELECT=1 GGML_HEXAGON_OPPOLL=0 GGML_HEXAGON_OPQUEUE=32
+  GGML_HEXAGON_POWER_MODE=burst ./bin/llama-cli -m ~/Models/Qwen3-1.7B-Q4_0.gguf
+  --device HTP0 -ngl 99 -n 16 -p "hi"
+- History: session open failed with FastRPC 0x80000600 (was 0x72 without CDSP).
+  dsp_a mounted read-only at /tmp/dsp_a contains fastrpc_shell_unsigned_3
+  matching the firmware build. ADSP_LIBRARY_PATH with bundle lib and
+  /tmp/dsp_a/cdsp made no change. Known references: Radxa Dragon Q6A
+  0x80000600 threads (firmware/shell mismatch), github fastrpc issue 325,
+  llama.cpp issue 19634.
+
+## Pogo keyboard (broken on 7.3.5-46)
+- hid-nanosic-uke probe fails ENOENT for firmware qcom/uke/nanosic/MCU_Upgrade.bin
+  (now copied there from /lib/firmware/nanosic/).
+- i2c 5-004c has no driver bound.
+- uke-keyboard-auth.service inactive: ConditionPathExists=/dev/nanosic_auth unmet.
 
 ## Battery (separate issue, same kernel)
 - UPower: CriticalPowerAction=Ignore, AllowRiskyCriticalPowerAction=true (no suspend).
@@ -76,14 +109,24 @@ Never stall; build in the cloud, never heavy-compile on the tablet.
 - Evidence: 0% critical alert was a literal 0 sample in UPower history; charge_counter
   is a real coulomb counter (840->1468 mAh at ~5 A); AOP gauge recalibrated after the glitch.
 
+## Reboot policy (NEVER reboot)
+- sleep/suspend/hibernate targets masked; logind ignores lid/power; hypridle has
+  no suspend listener; UPower critical action Ignore.
+
 ## Next move
-1. Kernel 7.3.5-46 INSTALLED + FLASHED to boot_a (2026-12-21):
+1. DONE (2026-12-21): kernel 7.3.5-46 INSTALLED + FLASHED to boot_a, and the user
+   now runs 7.3.5-46 from boot_a:
    - CI run 50683576101 SUCCESS; artifact senemos-uke-kernel-rpms-50683576101.
    - core RPM payload extracted (blocking deps uke-boot-integration etc. not needed for manual flash; no scriptlets).
    - Modules at /usr/lib/modules/7.3.5-46 (depmod done); 7.3.1-107 untouched.
    - boot_a flashed: sha256 80a01da18b06c148d84783e72706823ec3b9cfaac3fbf4d115fe0e3e2870b7eb
      (kernel payload 81099264 B, mkbootimg v4 + avbtool NONE). Image: /tmp/opencode/boot_a-7.3.5-46.img (tmpfs - rebuild with ~/npu-helpers/rebuild-boot.sh 7.3.5-46 if wiped).
-2. REBOOT pending. If uname -r is still 7.3.1-107 after reboot (booted boot_b),
-   flash boot_b with the same image (slot-independent).
-   Recovery: fastboot flash boot_a ~/uke-backup/kernel-chain/boot_a.img
-3. After boot: ~/npu-helpers/htp-smoke-test.sh (expect /dev/fastrpc-cdsp, then HTP0 tokens).
+   - Slot state invisible from Linux (misc/BCB empty, GPT attrs = Qualcomm A/B
+     flags); boot_a was selected manually in the bootloader.
+2. CDSP is up: remoteproc2 (cdsp) running, /dev/fastrpc-cdsp and
+   /dev/fastrpc-cdsp-secure present.
+3. DONE: HTP0 runs Qwen3-1.7B (34.8 t/s gen, 133.7 t/s prompt). FastRPC
+   0x80000600 fix: shell in /usr/lib/dsp/cdsp + ADSP_LIBRARY_PATH (see HTP runtime).
+4. Pogo keyboard broken on 7.3.5-46 (see Pogo keyboard section).
+5. NEVER reboot (see Reboot policy). Recovery if ever needed:
+   fastboot flash boot_a ~/uke-backup/kernel-chain/boot_a.img
