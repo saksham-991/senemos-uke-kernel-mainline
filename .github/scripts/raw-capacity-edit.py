@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Make 100 * charge_counter / charge_full the single source of truth.
+"""Make 100 * charge_counter / charge_full the source of truth for capacity.
 
-Everything (UPower, quickshell, btop, notifications, Hyprland widgets) reads
-the qcom-battmgr battery. Overriding CAPACITY alone is not enough because
-upowerd also consumes energy_now/charge_now, so all three are made consistent
-with the raw counter.
+Every consumer (UPower, quickshell, btop, notifications, widgets) ultimately
+reads the qcom-battmgr battery; this driver exposes no energy_now/energy_full/
+charge_now, so upowerd falls back to CAPACITY - overriding it fixes them all.
 
 The native profile verifies qcom_battmgr.c against a signed charge-online
 contract (before/after hashes around its own patch), so the contract is
 updated in the same step: the before hash is recomputed from the edited file
-and the after hash from a temp simulation of the maintainers' patch. Any
-unexpected state leaves the battery untouched so the kernel build continues.
+and the after hash from a temp simulation of the maintainers' patch. The edit
+only inserts lines INSIDE the battery CAPACITY case so that patch keeps
+applying. Any unexpected state leaves the battery untouched so the kernel
+build continues.
 
 Runs inside rpmbuild %prep, cwd = kernel source tree.
 """
@@ -27,7 +28,7 @@ import tempfile
 p = "drivers/power/supply/qcom_battmgr.c"
 contract = "native-profile/manifests/charge-online-cap-20261111.json"
 mpatch = "native-profile/src/power/0002-uke-existing-cap-online-reapply.patch"
-MARK = "qcom_battmgr_raw_percent"
+MARK = "qcom_battmgr raw capacity"
 
 
 def sha(path):
@@ -58,50 +59,23 @@ if unit is None or unit["before_sha256"] != sha(p):
 m = re.search(r"^static int qcom_battmgr_bat_get_property\(", orig, re.M)
 if not m:
     warn("qcom_battmgr_bat_get_property not found")
+nxt = re.search(r"^static ", orig[m.end():], re.M)
+end = m.end() + nxt.start() if nxt else len(orig)
+body = orig[m.start():end]
 
-HELPER = """static int qcom_battmgr_raw_percent(struct qcom_battmgr *battmgr)
-{
-	u64 raw;
-
-	if (!battmgr->info.last_full_capacity || !battmgr->info.charge_count)
-		return -1;
-
-	raw = (u64)battmgr->info.charge_count * 100;
-	raw = (raw + battmgr->info.last_full_capacity / 2) /
-	      battmgr->info.last_full_capacity;
-	return raw > 100 ? 100 : (int)raw;
-}
-
-"""
-s = orig[:m.start()] + HELPER + orig[m.start():]
-
-
-def insert_after(text, prop, want_unit, code):
-    label = f"case POWER_SUPPLY_PROP_{prop}:"
-    start = text.index(label)
-    end = text.find("case POWER_SUPPLY_PROP_", start + len(label))
-    end = len(text) if end < 0 else end
-    block = text[start:end]
-    guard = f"if (unit != QCOM_BATTMGR_UNIT_{want_unit})"
-    if guard in block:
-        pos = block.index("\n", block.index("return -ENODATA;", block.index(guard))) + 1
-    else:
-        pos = block.index("\n") + 1
-    return text[:start] + block[:pos] + code + block[pos:] + text[end:]
-
-
-s = insert_after(s, "CAPACITY", "", """\t\tif (qcom_battmgr_raw_percent(battmgr) >= 0) {
-\t\t\tval->intval = qcom_battmgr_raw_percent(battmgr);
+label = "case POWER_SUPPLY_PROP_CAPACITY:"
+if label not in body:
+    warn("CAPACITY case not found in qcom_battmgr_bat_get_property")
+pos = body.index("\n", body.index(label)) + 1
+CODE = """\t\tif (battmgr->info.last_full_capacity && battmgr->info.charge_count) {
+\t\t\tu64 raw = (u64)battmgr->info.charge_count * 100; /* qcom_battmgr raw capacity */
+\t\t\traw = (raw + battmgr->info.last_full_capacity / 2) /
+\t\t\t      battmgr->info.last_full_capacity;
+\t\t\tval->intval = raw > 100 ? 100 : (int)raw;
 \t\t\tbreak;
 \t\t}
-""")
-for prop, unitname in (("CHARGE_NOW", "mAh"), ("ENERGY_NOW", "mWh")):
-    s = insert_after(s, prop, unitname, f"""\t\tif (qcom_battmgr_raw_percent(battmgr) >= 0) {{
-\t\t\tval->intval = (u64)battmgr->info.last_full_capacity *
-\t\t\t\t      qcom_battmgr_raw_percent(battmgr) / 100;
-\t\t\tbreak;
-\t\t}}
-""")
+"""
+s = orig[:m.start()] + body[:pos] + CODE + body[pos:] + orig[end:]
 
 # Simulate the maintainers' patch on the edited source in a scratch tree.
 try:
@@ -116,6 +90,10 @@ try:
         if p not in targets:
             warn("maintainer patch does not touch qcom_battmgr.c")
         for t in targets:
+            # the patch also CREATES files (e.g. Documentation/ABI/testing/...);
+            # those do not exist yet and git apply creates them itself
+            if not os.path.exists(t):
+                continue
             os.makedirs(os.path.join(tmp, os.path.dirname(t)), exist_ok=True)
             shutil.copy(t, os.path.join(tmp, t))
         open(os.path.join(tmp, p), "w").write(s)
