@@ -72,7 +72,10 @@ jobs:
             -w /work \
             "$FEDORA_IMAGE" sleep infinity
           docker exec fedora-build dnf -y install \
-            make dnf5-plugins findutils curl jq cpio xz tar coreutils python3 rpm-build
+            make dnf5-plugins findutils curl jq cpio xz tar coreutils python3 rpm-build zstd
+          # rawhide can ship a zstd CLI and libzstd from different builds; the
+          # module-compression step needs a self-consistent pair.
+          docker exec fedora-build bash -c 'dnf -y upgrade zstd libzstd; zstd --version; echo x | zstd -qT1 - | zstd -dq >/dev/null'
 
       - name: Enable the Uke COPR repository
         run: |
