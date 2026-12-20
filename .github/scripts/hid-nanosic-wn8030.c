@@ -17,6 +17,8 @@
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
 
+static bool mi_auth;
+
 #define WN8030_HEADER_ADDR 0x7FC0
 #define WN8030_CODE_ADDR 0x8000
 
@@ -567,7 +569,6 @@ static void nanosic_wn8030_handle_vendor(struct nanosic_wn8030 *nanosic, u8 *buf
 	}
 }
 
-static bool mi_auth;
 module_param(mi_auth, bool, 0444);
 MODULE_PARM_DESC(mi_auth, "Answer the MCU MiAuth handshake; needs a token provider (default: off)");
 
