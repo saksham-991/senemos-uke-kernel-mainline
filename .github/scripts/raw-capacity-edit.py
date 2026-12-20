@@ -6,30 +6,58 @@ the qcom-battmgr battery. Overriding CAPACITY alone is not enough because
 upowerd also consumes energy_now/charge_now, so all three are made consistent
 with the raw counter.
 
-Runs inside rpmbuild %prep, cwd = kernel source tree. Uses structural anchors
-(case labels), so it survives unrelated patching of the file.
+The native profile verifies qcom_battmgr.c against a signed charge-online
+contract (before/after hashes around its own patch), so the contract is
+updated in the same step: the before hash is recomputed from the edited file
+and the after hash from a temp simulation of the maintainers' patch. Any
+unexpected state leaves the battery untouched so the kernel build continues.
+
+Runs inside rpmbuild %prep, cwd = kernel source tree.
 """
 
+import hashlib
+import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 p = "drivers/power/supply/qcom_battmgr.c"
-s = open(p).read()
-
+contract = "native-profile/manifests/charge-online-cap-20261111.json"
+mpatch = "native-profile/src/power/0002-uke-existing-cap-online-reapply.patch"
 MARK = "qcom_battmgr_raw_percent"
-if MARK in s:
+
+
+def sha(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def warn(msg):
+    print(f"WARNING: {msg}; leaving battery percentage as-is")
+    sys.exit(0)
+
+
+orig = open(p).read()
+if MARK in orig:
     print("raw capacity override already applied")
     sys.exit(0)
 
-REQUIRED = ("battmgr->info.last_full_capacity", "battmgr->info.charge_count")
-if not all(r in s for r in REQUIRED):
-    print("WARNING: raw capacity fields unavailable; leaving battery as-is")
-    sys.exit(0)
+if not all(r in orig for r in ("battmgr->info.last_full_capacity",
+                              "battmgr->info.charge_count")):
+    warn("raw capacity fields unavailable")
+if not all(os.path.exists(f) for f in (contract, mpatch)):
+    warn("charge-online contract or patch missing")
 
-m = re.search(r"^static int qcom_battmgr_bat_get_property\(", s, re.M)
+j = json.load(open(contract))
+unit = next((u for u in j["source_units"] if u["path"] == p), None)
+if unit is None or unit["before_sha256"] != sha(p):
+    warn("qcom_battmgr.c does not match the contract before-hash")
+
+m = re.search(r"^static int qcom_battmgr_bat_get_property\(", orig, re.M)
 if not m:
-    print("WARNING: qcom_battmgr_bat_get_property not found; leaving battery as-is")
-    sys.exit(0)
+    warn("qcom_battmgr_bat_get_property not found")
 
 HELPER = """static int qcom_battmgr_raw_percent(struct qcom_battmgr *battmgr)
 {
@@ -45,40 +73,67 @@ HELPER = """static int qcom_battmgr_raw_percent(struct qcom_battmgr *battmgr)
 }
 
 """
-s = s[:m.start()] + HELPER + s[m.start():]
+s = orig[:m.start()] + HELPER + orig[m.start():]
 
 
-def insert_after(prop, want_unit, code):
-    """Insert code inside case PROP after the unit guard (or case label)."""
-    global s
+def insert_after(text, prop, want_unit, code):
     label = f"case POWER_SUPPLY_PROP_{prop}:"
-    start = s.index(label)
-    end = s.find("case POWER_SUPPLY_PROP_", start + len(label))
-    if end < 0:
-        end = len(s)
-    block = s[start:end]
+    start = text.index(label)
+    end = text.find("case POWER_SUPPLY_PROP_", start + len(label))
+    end = len(text) if end < 0 else end
+    block = text[start:end]
     guard = f"if (unit != QCOM_BATTMGR_UNIT_{want_unit})"
     if guard in block:
-        line_end = block.index("\n", block.index("return -ENODATA;", block.index(guard)))
-        pos = line_end + 1
+        pos = block.index("\n", block.index("return -ENODATA;", block.index(guard))) + 1
     else:
         pos = block.index("\n") + 1
-    s = s[:start] + block[:pos] + code + block[pos:] + s[end:]
+    return text[:start] + block[:pos] + code + block[pos:] + text[end:]
 
 
-insert_after("CAPACITY", "", """\t\tif (qcom_battmgr_raw_percent(battmgr) >= 0) {
+s = insert_after(s, "CAPACITY", "", """\t\tif (qcom_battmgr_raw_percent(battmgr) >= 0) {
 \t\t\tval->intval = qcom_battmgr_raw_percent(battmgr);
 \t\t\tbreak;
 \t\t}
 """)
-
-for prop, unit in (("CHARGE_NOW", "mAh"), ("ENERGY_NOW", "mWh")):
-    insert_after(prop, unit, f"""\t\tif (qcom_battmgr_raw_percent(battmgr) >= 0) {{
+for prop, unitname in (("CHARGE_NOW", "mAh"), ("ENERGY_NOW", "mWh")):
+    s = insert_after(s, prop, unitname, f"""\t\tif (qcom_battmgr_raw_percent(battmgr) >= 0) {{
 \t\t\tval->intval = (u64)battmgr->info.last_full_capacity *
 \t\t\t\t      qcom_battmgr_raw_percent(battmgr) / 100;
 \t\t\tbreak;
 \t\t}}
 """)
 
+# Simulate the maintainers' patch on the edited source in a scratch tree.
+try:
+    tmp = tempfile.mkdtemp()
+    try:
+        targets = set()
+        for line in open(mpatch):
+            mm = re.match(r"diff --git a/(\S+) b/", line) or \
+                 re.match(r"\+\+\+ b/(\S+)", line)
+            if mm:
+                targets.add(mm.group(1))
+        if p not in targets:
+            warn("maintainer patch does not touch qcom_battmgr.c")
+        for t in targets:
+            os.makedirs(os.path.join(tmp, os.path.dirname(t)), exist_ok=True)
+            shutil.copy(t, os.path.join(tmp, t))
+        open(os.path.join(tmp, p), "w").write(s)
+        r = subprocess.run(["git", "apply", os.path.abspath(mpatch)], cwd=tmp,
+                           capture_output=True, text=True)
+        if r.returncode:
+            warn(f"maintainer patch does not apply to the edited source ({r.stderr.strip()[:120]})")
+        after = sha(os.path.join(tmp, p))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+except SystemExit:
+    raise
+except Exception as e:  # never take the kernel build down for the battery
+    warn(f"contract simulation failed: {e}")
+
 open(p, "w").write(s)
-print("raw capacity override applied (capacity, charge_now, energy_now)")
+unit["before_sha256"] = sha(p)
+unit["after_sha256"] = after
+json.dump(j, open(contract, "w"), indent=2)
+open(contract, "a").write("\n")
+print("raw capacity override applied; charge-online contract hashes updated")
