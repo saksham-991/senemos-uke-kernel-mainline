@@ -139,7 +139,7 @@ jobs:
         if: failure()
         run: |
           mkdir -p build/debug
-          docker exec fedora-build bash -c 'f=$(find /work/build/rpmbuild/BUILD -path "*/drivers/remoteproc/qcom_q6v5_pas.c" 2>/dev/null | head -1); if [ -n "$f" ]; then cp "$f" /work/build/debug/ && sha256sum "$f" > /work/build/debug/sha256.txt; fi; ls /work/build/debug' || true
+          docker exec fedora-build bash -c 'f=$(find /work/build/rpmbuild/BUILD -path "*/drivers/remoteproc/qcom_q6v5_pas.c" 2>/dev/null | head -1); if [ -n "$f" ]; then cp "$f" /work/build/debug/ && sha256sum "$f" > /work/build/debug/sha256.txt; fi; g=$(find /work/build/rpmbuild/BUILD -path "*/drivers/power/supply/qcom_battmgr.c" 2>/dev/null | head -1); if [ -n "$g" ]; then cp "$g" /work/build/debug/ && sha256sum "$g" >> /work/build/debug/sha256.txt; fi; ls /work/build/debug' || true
           docker exec fedora-build chown -R "$(id -u):$(id -g)" /work/build/debug || true
           sha256sum build/debug/qcom_q6v5_pas.c 2>/dev/null || true
 
