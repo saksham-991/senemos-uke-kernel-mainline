@@ -20,6 +20,7 @@ on:
     branches: [npu-ci]
     paths:
       - '.github/workflows/kernel-build.yml'
+      - '.github/scripts/**'
       - 'kernel/patches/remoteproc/**'
 
 permissions:
