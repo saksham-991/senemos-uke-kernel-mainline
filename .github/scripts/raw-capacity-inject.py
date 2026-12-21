@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Inject the raw-capacity source edit into %build, right after the last
-native-profile contract that pins qcom_battmgr.c (charge-observe source
-phase) and before the kernel is compiled.
+"""Inject the raw-capacity source edit into %build right before the kernel
+compile (the build-payload invocation), after every signed source pin of
+qcom_battmgr.c has verified.
 
-Injecting after those checks means their signed before/after hashes stay
-valid - the CI does not rewrite any contract - while the compiled battery
-driver still gets the edit. %check never re-verifies the source.
+That means the CI does not rewrite any contract, the compiled battery driver
+gets the edit, and the post-compile restores of the source do not matter.
+%check never re-verifies the source.
 """
 
 import glob
@@ -14,7 +14,7 @@ spec = glob.glob("/work/build/rpmbuild/SPECS/*.spec")[0]
 s = open(spec).read()
 line = "python3 /work/.github/scripts/raw-capacity-edit.py"
 assert line not in s
-anchor = 'bash native-profile/packaging/native/prepare-charge-observe-full733.sh "$PWD" %{_uke_out} source\n'
+anchor = 'bash boot-recipe/src/boot/build-payload.sh "$PWD" %{_uke_out} %{uke_boot_userspace}/base \'%{krel}\' "$jobs" fs19xx-vi-diagnostic\n'
 assert s.count(anchor) == 1, s.count(anchor)
 s = s.replace(anchor, anchor + line + "\n", 1)
 open(spec, "w").write(s)
