@@ -2,12 +2,26 @@
 """Patch the GENI I2C driver so the bus clock can be overridden at module
 load time (uke_i2c_khz=400), for pogo keyboard bring-up testing.
 
-Runs inside rpmbuild %build (cwd = kernel source tree) right after the
-native-profile finished preparing drivers/i2c/busses/i2c-qcom-geni.c."""
+Modes:
+  patch   - save the pristine file and add the module parameter
+  revert  - restore the pristine file (the native-profile re-checks it)
+
+Runs inside rpmbuild %build (cwd = kernel source tree)."""
 
 import hashlib
+import shutil
+import sys
 
 p = "drivers/i2c/busses/i2c-qcom-geni.c"
+backup = "/work/build/geni-i2c-pristine.c"
+mode = sys.argv[1] if len(sys.argv) > 1 else "patch"
+
+if mode == "revert":
+    shutil.copyfile(backup, p)
+    print("geni i2c source restored")
+    raise SystemExit(0)
+
+shutil.copyfile(p, backup)
 s = open(p).read()
 print("geni source sha256 before patch:", hashlib.sha256(s.encode()).hexdigest())
 
