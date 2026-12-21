@@ -48,6 +48,7 @@ struct nanosic_wn8030 {
 	struct gpio_desc *status_gpio;
 	struct gpio_desc *sleep_gpio;
 	struct gpio_desc *reset_gpio;
+	bool sleep_inverted;	/* DT calls the line "wake" (active high) */
 	struct regulator_bulk_data supplies[ARRAY_SIZE(nanosic_wn8030_supply_names)];
 
 	struct regmap *regmap;
@@ -830,6 +831,13 @@ static void nanosic_wn8030_fw_worker(struct work_struct *data)
 		dev_warn(nanosic->dev, "deferred MCU firmware upload failed: %d\n", ret);
 }
 
+static void nanosic_wn8030_set_sleep(struct nanosic_wn8030 *nanosic, int value)
+{
+	/* "sleep" is active low; the uke DT's equivalent line is "wake". */
+	gpiod_set_value_cansleep(nanosic->sleep_gpio,
+				 nanosic->sleep_inverted ? !value : value);
+}
+
 static int nanosic_wn8030_power_on(struct nanosic_wn8030 *nanosic)
 {
 	int ret;
@@ -843,14 +851,14 @@ static int nanosic_wn8030_power_on(struct nanosic_wn8030 *nanosic)
 
 	gpiod_set_value_cansleep(nanosic->reset_gpio, 0);
 	msleep(20); /* On Pad 6S Pro we only wait for WN8030 bootrom start */
-	gpiod_set_value_cansleep(nanosic->sleep_gpio, 0);
+	nanosic_wn8030_set_sleep(nanosic, 0);
 
 	return 0;
 }
 
 static void nanosic_wn8030_power_off(struct nanosic_wn8030 *nanosic)
 {
-	gpiod_set_value_cansleep(nanosic->sleep_gpio, 1);
+	nanosic_wn8030_set_sleep(nanosic, 1);
 	gpiod_set_value_cansleep(nanosic->reset_gpio, 1);
 	msleep(10);
 	regulator_bulk_disable(ARRAY_SIZE(nanosic_wn8030_supply_names), nanosic->supplies);
@@ -968,23 +976,31 @@ static int nanosic_wn8030_probe(struct i2c_client *client)
 		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->reset_gpio),
 				     "failed to get reset gpio\n");
 
-	nanosic->status_gpio = devm_gpiod_get(nanosic->dev, "status", GPIOD_IN);
+	nanosic->status_gpio = devm_gpiod_get_optional(nanosic->dev, "status", GPIOD_IN);
 	if (IS_ERR(nanosic->status_gpio))
 		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->status_gpio),
 				     "failed to get status gpio\n");
 
 	nanosic->sleep_gpio = devm_gpiod_get(nanosic->dev, "sleep", GPIOD_OUT_LOW);
+	if (IS_ERR(nanosic->sleep_gpio)) {
+		/* the uke DT names the same line "wake", active high */
+		nanosic->sleep_gpio = devm_gpiod_get(nanosic->dev, "wake", GPIOD_OUT_LOW);
+		nanosic->sleep_inverted = true;
+	}
 	if (IS_ERR(nanosic->sleep_gpio))
 		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->sleep_gpio),
 				     "failed to get sleep gpio\n");
 
-	for (u32 i = 0; i < ARRAY_SIZE(nanosic_wn8030_supply_names); i++)
-		nanosic->supplies[i].supply = nanosic_wn8030_supply_names[i];
-
-	ret = devm_regulator_bulk_get(nanosic->dev, ARRAY_SIZE(nanosic_wn8030_supply_names),
-				      nanosic->supplies);
-	if (ret)
-		return dev_err_probe(nanosic->dev, ret, "failed to get regulators\n");
+	nanosic->supplies[0].consumer = devm_regulator_get(nanosic->dev, "vddio");
+	if (IS_ERR(nanosic->supplies[0].consumer))
+		nanosic->supplies[0].consumer = devm_regulator_get(nanosic->dev, "vdd");
+	if (IS_ERR(nanosic->supplies[0].consumer))
+		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->supplies[0].consumer),
+				     "failed to get vddio/vdd regulator\n");
+	nanosic->supplies[1].consumer = devm_regulator_get(nanosic->dev, "dvdd");
+	if (IS_ERR(nanosic->supplies[1].consumer))
+		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->supplies[1].consumer),
+				     "failed to get dvdd regulator\n");
 
 	ret = nanosic_wn8030_power_on(nanosic);
 	if (ret)
@@ -1091,7 +1107,7 @@ static int nanosic_wn8030_resume(struct device *dev)
 
 	enable_irq(nanosic->client->irq);
 
-	gpiod_set_value_cansleep(nanosic->sleep_gpio, 0);
+	nanosic_wn8030_set_sleep(nanosic, 0);
 	msleep(25);
 
 	if (nanosic->suspended) {
@@ -1119,7 +1135,7 @@ static int nanosic_wn8030_suspend(struct device *dev)
 	disable_irq(nanosic->client->irq);
 	cancel_delayed_work_sync(&nanosic->wake_worker);
 
-	gpiod_set_value_cansleep(nanosic->sleep_gpio, 1);
+	nanosic_wn8030_set_sleep(nanosic, 1);
 	msleep(10);
 	nanosic->suspended = true;
 
@@ -1131,6 +1147,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(nanosic_wn8030_pm_ops, nanosic_wn8030_suspend, n
 static const struct of_device_id __maybe_unused nanosic_wn8030_of_match[] = {
 	{ .compatible = "nanosic,wn8030-sheng", },
 	/* Xiaomi Pad 7 (uke) DT node uses these compatibles */
+	{ .compatible = "xiaomi,uke-wn8030", },
 	{ .compatible = "nanosic,wn8030-uke", },
 	{ .compatible = "nanosic,wn8030", },
 	{ },
