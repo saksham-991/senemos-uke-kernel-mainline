@@ -25,6 +25,15 @@ static bool mi_auth;
 #define XM_WN8030_I2C_READ (68)
 #define XM_WN8030_I2C_WRITE (66)
 
+/*
+ * Every wait in this driver is bounded.  Individual I2C transfers are bounded
+ * by the I2C adapter's transfer timeout; these limits bound the driver-level
+ * loops and handshakes that sit on top of them.
+ */
+#define WN8030_FW_TIMEOUT_MS	5000	/* whole upload, deadline checked per chunk */
+#define WN8030_FW_DELAY_MS	1000	/* let the system settle before uploading */
+#define WN8030_AUTH_TIMEOUT_MS	5000	/* MCU challenge -> userspace token */
+
 static const char * const nanosic_wn8030_supply_names[] = {
 	"vddio",	/* I/O power supply (1.8V) */
 	"dvdd",		/* Digital power supply (3.3V) */
@@ -44,6 +53,7 @@ struct nanosic_wn8030 {
 	struct regmap *regmap;
 	struct mutex conn_mutex;
 	struct delayed_work wake_worker;
+	struct delayed_work fw_work;
 
 	bool suspended;
 	bool keyboard_attached;
@@ -561,7 +571,7 @@ static void nanosic_wn8030_handle_vendor(struct nanosic_wn8030 *nanosic, u8 *buf
 		nanosic->auth_request_pending = true;
 		wake_up_interruptible(&nanosic->auth_read_wq);
 		if (wait_for_completion_interruptible_timeout(&nanosic->auth_token_ready,
-							      msecs_to_jiffies(5000)) <= 0) {
+							      msecs_to_jiffies(WN8030_AUTH_TIMEOUT_MS)) <= 0) {
 			dev_err(nanosic->dev, "timeout waiting for keyboard auth token\n");
 		} else {
 			nanosic_wn8030_xm_auth_s5t1(nanosic, nanosic->auth_token);
@@ -711,9 +721,15 @@ static int nanosic_wn8030_send_data(struct nanosic_wn8030 *nanosic, const u8 *fw
 	int ret;
 	struct wn8030_send_cmd send_cmd;
 	unsigned int offset = 0;
+	unsigned long deadline = jiffies + msecs_to_jiffies(WN8030_FW_TIMEOUT_MS);
 
 	while (ram_code_size > offset) {
 		unsigned int send_size;
+
+		if (time_after(jiffies, deadline)) {
+			dev_err(nanosic->dev, "firmware upload timed out at 0x%x\n", offset);
+			return -ETIMEDOUT;
+		}
 
 		memset(&send_cmd, 0, sizeof(send_cmd));
 		send_cmd.cmd = 0x07;
@@ -744,7 +760,8 @@ static int nanosic_wn8030_load_fw(struct nanosic_wn8030 *nanosic)
 	const struct firmware *firmware;
 	unsigned int ram_code_size;
 
-	ret = request_firmware(&firmware, "nanosic/MCU_Upgrade.bin", nanosic->dev);
+	/* Direct lookup only: never wait for a userspace firmware helper. */
+	ret = request_firmware_direct(&firmware, "nanosic/MCU_Upgrade.bin", nanosic->dev);
 	if (ret) {
 		dev_err(nanosic->dev, "failed to load MCU firmware\n");
 		return ret;
@@ -802,6 +819,17 @@ exit:
 	return ret;
 }
 
+static void nanosic_wn8030_fw_worker(struct work_struct *data)
+{
+	struct nanosic_wn8030 *nanosic =
+		container_of(data, struct nanosic_wn8030, fw_work.work);
+	int ret;
+
+	ret = nanosic_wn8030_load_fw(nanosic);
+	if (ret)
+		dev_warn(nanosic->dev, "deferred MCU firmware upload failed: %d\n", ret);
+}
+
 static int nanosic_wn8030_power_on(struct nanosic_wn8030 *nanosic)
 {
 	int ret;
@@ -833,7 +861,14 @@ static void nanosic_wn8030_wake_worker(struct work_struct *data)
 	struct nanosic_wn8030 *nanosic =
 		container_of(data, struct nanosic_wn8030, wake_worker.work);
 
-	nanosic_wn8030_set_kb_power(nanosic, true);
+	/*
+	 * Stop the keep-alive chain as soon as the MCU stops answering: an
+	 * endless retry loop against a dead device is exactly what must not
+	 * happen on a system that has to stay usable without the keyboard.
+	 */
+	if (nanosic_wn8030_set_kb_power(nanosic, true))
+		return;
+
 	schedule_delayed_work(&nanosic->wake_worker, msecs_to_jiffies(12000));
 }
 
@@ -872,10 +907,13 @@ static ssize_t nanosic_auth_read(struct file *file, char __user *buf,
 	if (count != sizeof(req))
 		return -EINVAL;
 
-	ret = wait_event_interruptible(nanosic->auth_read_wq,
-				       nanosic->auth_request_pending);
-	if (ret)
+	ret = wait_event_interruptible_timeout(nanosic->auth_read_wq,
+					       nanosic->auth_request_pending,
+					       msecs_to_jiffies(WN8030_AUTH_TIMEOUT_MS));
+	if (ret < 0)
 		return ret;
+	if (!ret)
+		return -ETIMEDOUT;
 
 	memcpy(req.uid, nanosic->auth_uid, sizeof(req.uid));
 	memcpy(req.challenge, nanosic->auth_challenge, sizeof(req.challenge));
@@ -954,7 +992,8 @@ static int nanosic_wn8030_probe(struct i2c_client *client)
 
 	nanosic->regmap = devm_regmap_init_i2c(client, &nanosic_wn8030_regmap_config);
 	if (IS_ERR(nanosic->regmap)) {
-		ret = dev_err_probe(nanosic->dev, ret, "failed to init regmap\n");
+		ret = dev_err_probe(nanosic->dev, PTR_ERR(nanosic->regmap),
+				    "failed to init regmap\n");
 		goto err;
 	}
 
@@ -964,6 +1003,7 @@ static int nanosic_wn8030_probe(struct i2c_client *client)
 	i2c_set_clientdata(client, nanosic);
 
 	INIT_DELAYED_WORK(&nanosic->wake_worker, nanosic_wn8030_wake_worker);
+	INIT_DELAYED_WORK(&nanosic->fw_work, nanosic_wn8030_fw_worker);
 
 	init_waitqueue_head(&nanosic->auth_read_wq);
 	init_completion(&nanosic->auth_token_ready);
@@ -980,21 +1020,26 @@ static int nanosic_wn8030_probe(struct i2c_client *client)
 	}
 
 	ret = nanosic_wn8030_check_boot_id(nanosic);
-	if (ret)
-		goto err_misc;
-
-	ret = nanosic_wn8030_get_boot_state(nanosic);
-	if (ret < 0)
-		goto err_misc;
-
 	if (ret) {
-		ret = dev_err_probe(nanosic->dev, -EINVAL, "unexpected initial bootloader state %d\n", ret);
+		/*
+		 * The MCU is absent, unpowered or not answering.  Do not
+		 * retry: a missing keyboard must never delay the boot.
+		 */
+		ret = -ENODEV;
 		goto err_misc;
 	}
 
-	ret = nanosic_wn8030_load_fw(nanosic);
-	if (ret)
+	ret = nanosic_wn8030_get_boot_state(nanosic);
+	if (ret < 0) {
+		ret = -ENODEV;
 		goto err_misc;
+	}
+
+	if (ret) {
+		ret = dev_err_probe(nanosic->dev, -ENODEV,
+				    "unexpected initial bootloader state %d\n", ret);
+		goto err_misc;
+	}
 
 	ret = devm_request_threaded_irq(&client->dev, client->irq,
 					NULL, nanosic_wn8030_handler,
@@ -1004,6 +1049,14 @@ static int nanosic_wn8030_probe(struct i2c_client *client)
 		ret = dev_err_probe(nanosic->dev, ret, "failed to request irq %d\n", client->irq);
 		goto err_misc;
 	}
+
+	/*
+	 * Firmware upload is deferred to a work item.  Probe, and therefore
+	 * boot, must never wait for request_firmware() or for a userspace
+	 * firmware helper; the worker is deadline-bounded and is cancelled
+	 * on remove/suspend.
+	 */
+	schedule_delayed_work(&nanosic->fw_work, msecs_to_jiffies(WN8030_FW_DELAY_MS));
 
 	return 0;
 
@@ -1019,6 +1072,7 @@ static void nanosic_wn8030_remove(struct i2c_client *client)
 {
 	struct nanosic_wn8030 *nanosic = i2c_get_clientdata(client);
 
+	cancel_delayed_work_sync(&nanosic->fw_work);
 	disable_irq(nanosic->client->irq);
 	cancel_delayed_work_sync(&nanosic->wake_worker);
 
@@ -1047,7 +1101,8 @@ static int nanosic_wn8030_resume(struct device *dev)
 		gpiod_set_value_cansleep(nanosic->reset_gpio, 0);
 		msleep(20);
 		nanosic->suspended = false;
-		return nanosic_wn8030_load_fw(nanosic);
+		schedule_delayed_work(&nanosic->fw_work, 0);
+		return 0;
 	}
 
 	/* Wake up keyboard after MCU exits sleep */
@@ -1060,6 +1115,7 @@ static int nanosic_wn8030_suspend(struct device *dev)
 {
 	struct nanosic_wn8030 *nanosic = dev_get_drvdata(dev);
 
+	cancel_delayed_work_sync(&nanosic->fw_work);
 	disable_irq(nanosic->client->irq);
 	cancel_delayed_work_sync(&nanosic->wake_worker);
 
@@ -1074,6 +1130,9 @@ static DEFINE_SIMPLE_DEV_PM_OPS(nanosic_wn8030_pm_ops, nanosic_wn8030_suspend, n
 
 static const struct of_device_id __maybe_unused nanosic_wn8030_of_match[] = {
 	{ .compatible = "nanosic,wn8030-sheng", },
+	/* Xiaomi Pad 7 (uke) DT node uses these compatibles */
+	{ .compatible = "nanosic,wn8030-uke", },
+	{ .compatible = "nanosic,wn8030", },
 	{ },
 };
 MODULE_DEVICE_TABLE(of, nanosic_wn8030_of_match);
