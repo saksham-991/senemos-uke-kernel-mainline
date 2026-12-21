@@ -853,6 +853,11 @@ static int nanosic_wn8030_power_on(struct nanosic_wn8030 *nanosic)
 	msleep(20); /* On Pad 6S Pro we only wait for WN8030 bootrom start */
 	nanosic_wn8030_set_sleep(nanosic, 0);
 
+	dev_info(nanosic->dev, "pogo vdd/io rail: %d uV\n",
+		 regulator_get_voltage(nanosic->supplies[0].consumer));
+	dev_info(nanosic->dev, "pogo dvdd rail: %d uV\n",
+		 regulator_get_voltage(nanosic->supplies[1].consumer));
+
 	return 0;
 }
 
@@ -991,8 +996,11 @@ static int nanosic_wn8030_probe(struct i2c_client *client)
 		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->sleep_gpio),
 				     "failed to get sleep gpio\n");
 
-	nanosic->supplies[0].consumer = devm_regulator_get(nanosic->dev, "vddio");
-	if (IS_ERR(nanosic->supplies[0].consumer))
+	/* A missing supply on a DT system yields a dummy regulator, not an
+	 * error, so pick the name from the DT instead of trying vddio first. */
+	if (device_property_present(nanosic->dev, "vddio-supply"))
+		nanosic->supplies[0].consumer = devm_regulator_get(nanosic->dev, "vddio");
+	else
 		nanosic->supplies[0].consumer = devm_regulator_get(nanosic->dev, "vdd");
 	if (IS_ERR(nanosic->supplies[0].consumer))
 		return dev_err_probe(nanosic->dev, PTR_ERR(nanosic->supplies[0].consumer),
