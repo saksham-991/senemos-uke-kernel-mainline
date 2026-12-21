@@ -120,9 +120,6 @@ jobs:
             echo "== forcing the raw mAh battery percentage"
             python3 /work/.github/scripts/raw-capacity-inject.py
 
-            echo "== building the PR32 pogo keyboard driver alongside"
-            python3 /work/.github/scripts/keyboard-driver-inject.py
-
             echo "== syncing invoker dma-bufs around fastrpc invokes"
             python3 /work/.github/scripts/fastrpc-sync-inject.py
 
