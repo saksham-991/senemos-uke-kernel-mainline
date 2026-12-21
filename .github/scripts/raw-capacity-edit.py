@@ -56,6 +56,21 @@ unit = next((u for u in j["source_units"] if u["path"] == p), None)
 if unit is None or unit["before_sha256"] != sha(p):
     warn("qcom_battmgr.c does not match the contract before-hash")
 
+# the contract file itself is pinned in native-profile/SHA256SUMS - it must be
+# updated together with the contract or every later `sha256sum -c SHA256SUMS`
+# fails (e.g. the charge-online %build check)
+sums = "native-profile/SHA256SUMS"
+sums_path = "./manifests/charge-online-cap-20261111.json"
+sums_line = None
+if os.path.exists(sums):
+    for line in open(sums):
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == sums_path:
+            sums_line = line
+            break
+if sums_line is None or sums_line.split()[0] != sha(contract):
+    warn("SHA256SUMS does not pin the charge-online contract")
+
 m = re.search(r"^static int qcom_battmgr_bat_get_property\(", orig, re.M)
 if not m:
     warn("qcom_battmgr_bat_get_property not found")
@@ -114,4 +129,8 @@ unit["before_sha256"] = sha(p)
 unit["after_sha256"] = after
 json.dump(j, open(contract, "w"), indent=2)
 open(contract, "a").write("\n")
-print("raw capacity override applied; charge-online contract hashes updated")
+lines = open(sums).read().splitlines(True)
+lines = [(f"{sha(contract)}  {sums_path}\n" if l.split()[1:] == [sums_path] else l)
+         for l in lines]
+open(sums, "w").writelines(lines)
+print("raw capacity override applied; charge-online contract + SHA256SUMS updated")
