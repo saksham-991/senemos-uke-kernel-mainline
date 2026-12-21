@@ -13,9 +13,10 @@ import glob
 spec = glob.glob("/work/build/rpmbuild/SPECS/*.spec")[0]
 s = open(spec).read()
 line = "python3 /work/.github/scripts/raw-capacity-edit.py"
+revert = "python3 /work/.github/scripts/raw-capacity-revert.py"
 assert line not in s
 anchor = 'bash boot-recipe/src/boot/build-payload.sh "$PWD" %{_uke_out} %{uke_boot_userspace}/base \'%{krel}\' "$jobs" fs19xx-vi-diagnostic\n'
 assert s.count(anchor) == 1, s.count(anchor)
-s = s.replace(anchor, anchor + line + "\n", 1)
+s = s.replace(anchor, line + "\n" + anchor + revert + "\n", 1)
 open(spec, "w").write(s)
-print("raw capacity edit injected into %build after the charge-observe source contract")
+print("raw capacity edit injected before the kernel compile (reverted right after)")

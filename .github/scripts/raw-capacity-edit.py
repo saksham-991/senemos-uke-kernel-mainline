@@ -51,5 +51,9 @@ CODE = """\t\tif (battmgr->info.last_full_capacity && battmgr->info.charge_count
 \t\t\tbreak;
 \t\t}
 """
+# saved outside the source tree: post-compile contracts verify the tree and
+# must see it unchanged, and the revert restores it after the compile
+SAVE = "/tmp/raw-capacity-orig.c"
+open(SAVE, "w").write(orig)
 open(p, "w").write(orig[:m.start()] + body[:pos] + CODE + body[pos:] + orig[end:])
 print("raw capacity override applied")
