@@ -13,15 +13,15 @@ lines = open(p).read().splitlines(keepends=True)
 out = []
 done_patch = done_revert = False
 for l in lines:
-    if not done_revert and "prepare-feedback-geni.sh" in l and " restore " in l:
+    if not done_revert and "prepare-gpi.sh" in l and " restore " in l:
         out.append("python3 /work/.github/scripts/geni-i2c-speed-patch.py revert\n")
         done_revert = True
     out.append(l)
-    if not done_patch and "prepare-feedback-geni.sh" in l and " prepare " in l:
+    if not done_patch and "prepare-gpi.sh" in l and " prepare " in l:
         out.append("python3 /work/.github/scripts/geni-i2c-speed-patch.py patch\n")
         done_patch = True
 
-assert done_patch and done_revert, "feedback-geni prepare/restore lines not found"
+assert done_patch and done_revert, "gpi prepare/restore lines not found"
 os.makedirs("/work/build", exist_ok=True)
 open(p, "w").write("".join(out))
-print("geni i2c speed override injected around the build")
+print("geni i2c speed override injected around the build (gpi anchors)")
