@@ -123,6 +123,9 @@ jobs:
             echo "== building the PR32 pogo keyboard driver alongside"
             python3 /work/.github/scripts/keyboard-driver-inject.py
 
+            echo "== syncing invoker dma-bufs around fastrpc invokes"
+            python3 /work/.github/scripts/fastrpc-sync-inject.py
+
             echo "== installing BuildRequires"
             cd /work/build/rpmbuild
             # rawhide drifts past the exact toolchain pins in the spec; keep the
