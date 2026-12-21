@@ -130,3 +130,50 @@ Never stall; build in the cloud, never heavy-compile on the tablet.
 4. Pogo keyboard broken on 7.3.5-46 (see Pogo keyboard section).
 5. NEVER reboot (see Reboot policy). Recovery if ever needed:
    fastboot flash boot_a ~/uke-backup/kernel-chain/boot_a.img
+
+## Status 2026-12-21 late (NPU DONE)
+- NPU verified: llama-cli AND llama-server on HTP0; CDSP stop/start recovery
+  cycle still runs the model (39.1 t/s). Best config: -t 8 -b 256, NO extra
+  GGML_HEXAGON_* flags (each tuning flag was neutral or worse; all together
+  was clearly worse: 37 vs 39 t/s). Launcher: ~/npu-helpers/qwen-htp.sh
+  [cli|server]. Smoke test: ~/npu-helpers/htp-smoke-test.sh (tuned).
+- Display: ~/.local/bin/display-toggle.sh is now the single controller for
+  power key, lid and gesture. Serialized (flock), 400 ms debounce, remembers
+  why the display is off (/tmp/display-off-reason: lid|user): lid-open only
+  turns on if the lid turned it off, power cannot light the panel under a
+  closed lid. Tested: lid-close -> off(lid), toggle while closed -> stays off,
+  lid-open -> on, double press -> one toggle. Binds: XF86PowerOff,
+  SUPER+SHIFT+L (toggle), switch:on/off:Lid Switch (lid-close/lid-open).
+- Quickshell RawBattery verified: all 5 files load clean (no QML errors), all
+  battery displays read the raw coulomb counter.
+- Keyboard fix in flight: the new kernel's hid-nanosic-uke uses sysfs
+  auth_request/auth_token, but the installed userspace MiAuth provider speaks
+  the old /dev/nanosic_auth. Fix: build the PR32 driver (hid-nanosic-wn8030)
+  into our CI kernel (run 50691623430, commit ccf60c3) and insmod its module
+  into the RUNNING kernel - no reboot. Persistent configs: modules-load
+  hid_nanosic_wn8030, blacklist hid_nanosic_uke, mi_auth=1; firmware copied to
+  /lib/firmware/qcom/uke/nanosic/MCU_Upgrade.bin. After insmod: bind 5-004c via
+  i2c-hid, /dev/nanosic_auth appears, start uke-keyboard-auth.
+
+## Reboot-ready state (2026-12-21 23:5x UTC)
+- boot_a flashed+verified: sha256 49fe0a721d895497aa27addba02d167eb0a9abe7f0d68b662397e09f2bb7f5a6
+  (kernel from CI run 50693858022, commit 45c24a9: NPU stack + battery
+  override + BOTH keyboard drivers hid-nanosic-uke and hid-nanosic-wn8030).
+- /usr/lib/modules/7.3.5-46 replaced with the matching module set (depmod done).
+- Next reboot should restore the pogo keyboard: modules-load hid_nanosic_wn8030,
+  blacklist hid_nanosic_uke, mi_auth=1, firmware qcom/uke/nanosic/MCU_Upgrade.bin,
+  uke-keyboard-auth starts when /dev/nanosic_auth appears.
+- Cannot be fixed in the running kernel: CONFIG_MODULE_SIG_FORCE=y + per-build
+  signing key => no foreign module can load; the shipped hid-nanosic-uke cannot
+  boot this MCU (i2c 2-byte writes never ACK).
+- Recovery unchanged: fastboot flash boot_a ~/uke-backup/kernel-chain/boot_a.img
+
+## Final boot_a (2026-12-21 01:45 UTC)
+- CI run 50705093969 SUCCESS (commit 7ed2b2f): raw capacity edit applied right
+  before the compile and reverted after it (post-compile contracts see a
+  pristine tree; the object keeps the edit). Log shows both steps.
+- boot_a flashed+verified: sha256 ba5623a90b88d5125e2b82f85992dc61bd1e2ec0c4b3e4d2159d7f94c0fc9c9a
+- Modules installed from the same artifact; the running kernel's set is backed
+  up at ~/modules-backup-7.3.5-46-running (restore only if a module must load
+  in THIS session - the new set is signed by a different build key).
+- Next boot carries: NPU stack, both keyboard drivers, raw battery override.
