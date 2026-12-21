@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Inject the GENI I2C clock-override patch into the build's %build section.
-
-Mirrors keyboard-driver-inject.py: edits the spec generated from the parent
-SRPM so geni-i2c-speed-patch.py runs against the extracted kernel tree."""
+"""Inject the GENI I2C clock-override patch right after the native-profile
+finishes preparing i2c-qcom-geni.c (so its source checksum check passes
+first), and before the kernel build compiles the module."""
 
 import glob
 
 p = glob.glob("/work/build/rpmbuild/SPECS/*.spec")[0]
-s = open(p).read()
-marker = "\n%build\n"
-block = (
-    "\n# bring-up: allow overriding the I2C bus clock at module load\n"
-    "python3 /work/.github/scripts/geni-i2c-speed-patch.py\n"
-)
-assert marker in s, "%build not found"
-i = s.index(marker)
-s = s[:i] + block + s[i:]
-open(p, "w").write(s)
-print("geni i2c speed override injected into %build")
+lines = open(p).read().splitlines(keepends=True)
+
+for idx, l in enumerate(lines):
+    if "prepare-feedback-geni.sh" in l and " prepare " in l:
+        lines.insert(idx + 1, "python3 /work/.github/scripts/geni-i2c-speed-patch.py\n")
+        break
+else:
+    raise SystemExit("feedback-geni prepare line not found in spec")
+
+open(p, "w").write("".join(lines))
+print("geni i2c speed override injected after feedback-geni prepare")

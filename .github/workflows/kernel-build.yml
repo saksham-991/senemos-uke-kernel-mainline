@@ -123,6 +123,9 @@ jobs:
             echo "== building the PR32 pogo keyboard driver alongside"
             python3 /work/.github/scripts/keyboard-driver-inject.py
 
+            echo "== allowing an I2C clock override for pogo bring-up"
+            python3 /work/.github/scripts/geni-i2c-speed-inject.py
+
             echo "== syncing invoker dma-bufs around fastrpc invokes"
             python3 /work/.github/scripts/fastrpc-sync-inject.py
 
