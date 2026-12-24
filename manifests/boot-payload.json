@@ -33,7 +33,7 @@
     },
     {
       "path": "packaging/native/prepare.sh",
-      "sha256": "337428ef996a7c2cd5e9251c67d5d6fbef8e2fb874a30f53bc2d83f44fddb5ae"
+      "sha256": "2f92140bf21555fd55c75450f13e347f44012ca381f6f386f71d2f2b534f1d2f"
     },
     {
       "path": "patches/boot/0005-uke-root-selector.patch",

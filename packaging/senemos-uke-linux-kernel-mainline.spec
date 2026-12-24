@@ -7,7 +7,7 @@
 Name: senemos-uke-linux-kernel-mainline
 Version: 7.3.1
 %if "%{version}" == "7.3.1"
-%global senemos_build_release 108
+%global senemos_build_release 109
 %else
 %global senemos_build_release 1
 %endif
@@ -481,6 +481,10 @@ cp -a boot-recipe/src/boot/licenses/. %{buildroot}/usr/share/licenses/%{name}-bo
 /usr/lib/senemos/default-boot.img
 
 %changelog
+* Fri Dec 25 2026 Saksham <saksham-991@users.noreply.github.com> - 7.3.1-109
+- Apply patches/boot/0025-cliffs-nsp-crypto-suppliers.patch in packaging/native/prepare.sh so nsp.lvl, qcom,cliffs-nsp_noc, and MASTER_CRYPTO/bcm_co0/bcm_sh1 suppliers probe for 32300000.remoteproc-cdsp.
+- Assert CDSP=1 in qup-interconnect-contract.sh.
+
 * Thu Dec 24 2026 Saksham <saksham-991@users.noreply.github.com> - 7.3.1-108
 - Branch directly from running 7.3.1-107 (5c87b0ff7e); keep exact Nanosic WN8030 keyboard and FS19xx audio stacks unchanged.
 - Add Cliffs CDSP PAS (0063-cliffs-cdsp-pas.patch) and ABL FastRPC non-secure CDSP bank translation (uke_cdsp_fastrpc).
