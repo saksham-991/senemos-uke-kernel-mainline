@@ -457,6 +457,99 @@ static int UKE_INIT uke_sensor_fastrpc(void *fdt)
 	return 0;
 }
 
+/*
+ * CDSP is the Hexagon v73 compute DSP. Admit only its non-secure FastRPC
+ * compute banks, translated from the OEM adsprpc graph to the native
+ * qcom,fastrpc binding. The secure bank (cb9) and every OEM context bank node
+ * stay disabled: uke_scope_smmu_clients already disabled them, and these
+ * copies are added afterwards so they keep their exact OEM stream IDs.
+ */
+static int UKE_INIT uke_cdsp_fastrpc(void *fdt)
+{
+	static const unsigned int ids[] = { 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17 };
+	static const unsigned int sids[] = {
+		0xc01, 0xc02, 0xc03, 0xc04, 0xc05, 0xc06, 0xc07, 0xc08,
+		0xc0c, 0xc0d, 0xc0e,
+	};
+	const char *path = "/soc/remoteproc-cdsp@32300000/glink-edge/qcom,msm_fastrpc_rpmsg";
+	fdt32_t maps[ARRAY_SIZE(ids)][3];
+	int smmu = fdt_path_offset(fdt, "/soc/apps-smmu@15000000");
+	unsigned int phandle = smmu < 0 ? 0 : fdt_get_phandle(fdt, smmu);
+	int node, length, ret, parent;
+	unsigned int i;
+	const fdt32_t *value;
+	const char *label;
+	char source[64], name[24];
+
+	if (!phandle)
+		return -FDT_ERR_BADPHANDLE;
+	node = fdt_path_offset(fdt, path);
+	if (node < 0 || fdt_node_check_compatible(fdt, node, "qcom,msm-fastrpc-rpmsg"))
+		return -FDT_ERR_BADVALUE;
+	label = fdt_getprop(fdt, node, "qcom,glink-channels", &length);
+	if (!label || length != sizeof("fastrpcglink-apps-dsp") ||
+	    memcmp(label, "fastrpcglink-apps-dsp", length))
+		return -FDT_ERR_BADVALUE;
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		snprintf(source, sizeof(source),
+			 "/soc/qcom,msm_fastrpc/qcom,msm_fastrpc_compute_cb%u", ids[i]);
+		node = fdt_path_offset(fdt, source);
+		if (node < 0 || fdt_node_check_compatible(fdt, node, "qcom,msm-fastrpc-compute-cb"))
+			return -FDT_ERR_BADVALUE;
+		label = fdt_getprop(fdt, node, "label", &length);
+		if (!label || length != sizeof("cdsprpc-smd") ||
+		    memcmp(label, "cdsprpc-smd", length))
+			return -FDT_ERR_BADVALUE;
+		value = fdt_getprop(fdt, node, "iommus", &length);
+		if (!value || length != sizeof(maps[i]) ||
+		    fdt32_to_cpu(value[0]) != phandle ||
+		    fdt32_to_cpu(value[1]) != sids[i] || fdt32_to_cpu(value[2]) != 0 ||
+		    !fdt_getprop(fdt, node, "dma-coherent", &length) || length ||
+		    fdt_getprop(fdt, node, "qcom,secure-context-bank", NULL))
+			return -FDT_ERR_BADVALUE;
+		memcpy(maps[i], value, sizeof(maps[i]));
+	}
+	node = fdt_path_offset(fdt, path);
+	ret = fdt_setprop_string(fdt, node, "compatible", "qcom,fastrpc");
+	if (ret)
+		return ret;
+	ret = fdt_setprop_string(fdt, node, "label", "cdsp");
+	if (ret)
+		return ret;
+	ret = fdt_setprop(fdt, node, "qcom,non-secure-domain", NULL, 0);
+	if (ret)
+		return ret;
+	ret = fdt_setprop_u32(fdt, node, "#address-cells", 1);
+	if (ret)
+		return ret;
+	ret = fdt_setprop_u32(fdt, node, "#size-cells", 0);
+	if (ret)
+		return ret;
+	ret = fdt_delprop(fdt, node, "qcom,intents");
+	if (ret && ret != -FDT_ERR_NOTFOUND)
+		return ret;
+	parent = fdt_path_offset(fdt, path);
+	for (i = ARRAY_SIZE(ids); i-- > 0;) {
+		snprintf(name, sizeof(name), "compute-cb@%u", ids[i]);
+		node = fdt_add_subnode(fdt, parent, name);
+		if (node < 0)
+			return node;
+		ret = fdt_setprop_string(fdt, node, "compatible", "qcom,fastrpc-compute-cb");
+		if (ret)
+			return ret;
+		ret = fdt_setprop_u32(fdt, node, "reg", ids[i]);
+		if (ret)
+			return ret;
+		ret = fdt_setprop(fdt, node, "iommus", maps[i], sizeof(maps[i]));
+		if (ret)
+			return ret;
+		ret = fdt_setprop(fdt, node, "dma-coherent", NULL, 0);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int UKE_INIT uke_backlight_bus(const void *fdt)
 {
 	const char *bus = "/soc/qcom,qupv3_1_geni_se@8c0000/i2c@890000";
@@ -1078,6 +1171,9 @@ int UKE_INIT uke_abl_transform(void *output, size_t capacity,
 	if (ret)
 		return ret;
 	ret = uke_sensor_fastrpc(output);
+	if (ret)
+		return ret;
+	ret = uke_cdsp_fastrpc(output);
 	if (ret)
 		return ret;
 	ret = uke_cpu_thermal(output);

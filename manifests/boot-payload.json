@@ -29,11 +29,11 @@
     },
     {
       "path": "packaging/native/native.config",
-      "sha256": "164d8e2ccfd80f93b083ba1cf7ae2a5bc79ca71fec9167fc4b7993eeb7083b0f"
+      "sha256": "945ec8cc36e144fbee4d25822dd143114fc076d7327a8b1897475855d8610655"
     },
     {
       "path": "packaging/native/prepare.sh",
-      "sha256": "d3d20c50d6e81372c2cc34a550b06e8080b0c7fe62e7e6b98650eaa838ddfd91"
+      "sha256": "337428ef996a7c2cd5e9251c67d5d6fbef8e2fb874a30f53bc2d83f44fddb5ae"
     },
     {
       "path": "patches/boot/0005-uke-root-selector.patch",
@@ -493,7 +493,7 @@
     },
     {
       "path": "src/boot/uke-abl.c",
-      "sha256": "e7a5c76d4100bea9600d14c56d2c010495e177cde9751fbe6849640c32b165a4"
+      "sha256": "df39d10b6c3a53dd482e733694d71f8e838f61c65e2fb6ceb41e1ae832a94aeb"
     },
     {
       "path": "src/boot/uke-bwmon.h",
@@ -737,7 +737,7 @@
     },
     {
       "path": "tests/kernel-hardening-config-contract.sh",
-      "sha256": "9f2c04c8df5fcf77501bf175473c76940b3207a9b64d0a20287b71fce4c18a6b"
+      "sha256": "6f94d49e737506e543802c657c42a7ed85d74a65b1a0963528f008e07316b964"
     },
     {
       "path": "tests/l3-provider-contract.sh",

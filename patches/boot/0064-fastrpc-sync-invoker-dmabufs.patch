@@ -1,0 +1,67 @@
+From: Saksham <saksham-991@users.noreply.github.com>
+Subject: [PATCH] misc: fastrpc: sync invoker dma-bufs around invokes
+
+The CPU and the DSP do not share caches in all paths. fastrpc_map_attach()
+maps invoker dma-bufs once and reuses the mapping across invokes, so CPU
+writes after the initial map can stay invisible to the DSP and DSP writes
+can stay invisible to the CPU until caches are synced.
+
+Sync every mapped buffer for the device before dma_wmb() and back for the
+CPU after dma_rmb() in fastrpc_internal_invoke(). Ported directly from
+senemos-uke-kernel-mainline branch fastrpc-sync-safe (f6d1fdfb0f).
+
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -1348,6 +1348,32 @@
+ 	return fastrpc_wait_for_response(ctx, kernel);
+ }
+ 
++/*
++ * The CPU and the DSP do not share caches. Invoker buffers are dma-bufs
++ * mapped once in fastrpc_map_attach() and reused across invokes, so the
++ * mapping done at map time is not enough: CPU writes after the map are
++ * invisible to the DSP and DSP writes are invisible to the CPU until the
++ * cache is invalidated. Sync every mapped buffer around each invoke.
++ */
++static void fastrpc_sync_maps(struct fastrpc_invoke_ctx *ctx, bool to_device)
++{
++	struct device *dev = ctx->fl->sctx->dev;
++	int i;
++
++	for (i = 0; i < ctx->nscalars; i++) {
++		struct fastrpc_map *map = ctx->maps[i];
++
++		if (!map || !map->table)
++			continue;
++		if (to_device)
++			dma_sync_sgtable_for_device(dev, map->table,
++						    DMA_BIDIRECTIONAL);
++		else
++			dma_sync_sgtable_for_cpu(dev, map->table,
++						 DMA_BIDIRECTIONAL);
++	}
++}
++
+ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 				   u32 handle, u32 sc,
+ 				   struct fastrpc_invoke_args *args)
+@@ -1376,6 +1402,9 @@
+ 	if (err)
+ 		goto bail;
+ 
++	/* publish CPU writes (weights, inputs) to the DSP before it runs */
++	fastrpc_sync_maps(ctx, true);
++
+ 	/* make sure that all CPU memory writes are seen by DSP */
+ 	dma_wmb();
+ 	/* Send invoke buffer to remote dsp */
+@@ -1396,6 +1425,9 @@
+ 
+ 	/* make sure that all memory writes by DSP are seen by CPU */
+ 	dma_rmb();
++
++	/* invalidate CPU caches so DSP results are actually visible */
++	fastrpc_sync_maps(ctx, false);
+ 	/* populate all the output buffers with results */
+ 	err = fastrpc_put_args(ctx, kernel);
+ 	if (err)

@@ -7,7 +7,7 @@
 Name: senemos-uke-linux-kernel-mainline
 Version: 7.3.1
 %if "%{version}" == "7.3.1"
-%global senemos_build_release 107
+%global senemos_build_release 108
 %else
 %global senemos_build_release 1
 %endif
@@ -481,6 +481,13 @@ cp -a boot-recipe/src/boot/licenses/. %{buildroot}/usr/share/licenses/%{name}-bo
 /usr/lib/senemos/default-boot.img
 
 %changelog
+* Thu Dec 24 2026 Saksham <saksham-991@users.noreply.github.com> - 7.3.1-108
+- Branch directly from running 7.3.1-107 (5c87b0ff7e); keep exact Nanosic WN8030 keyboard and FS19xx audio stacks unchanged.
+- Add Cliffs CDSP PAS (0063-cliffs-cdsp-pas.patch) and ABL FastRPC non-secure CDSP bank translation (uke_cdsp_fastrpc).
+- Sync invoker dma-bufs around FastRPC invokes (0064-fastrpc-sync-invoker-dmabufs.patch, ported from fastrpc-sync-safe).
+- Unset CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY and keep CONFIG_MODULE_SIG=y / KVM options matching running 7.3.1-107.
+- Strip msm.separate_gpu_kms=1 to match running 7.3.1-107.
+
 * Wed Nov 18 2026 multimode_Liu <dustymind@foxmail.com> - 7.3.1-107
 - Apply the Focus Keyboard overlay on its own, after the USB and display ones.
 - Re-anchor the native ABL patch on the four-overlay transform call.
