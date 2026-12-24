@@ -72,6 +72,7 @@ jobs:
             libfdt-devel python3 dracut systemd systemd-udev util-linux \
             coreutils grep sed findutils binutils ripgrep cpio f2fs-tools \
             diffutils patch which file
+          docker exec fedora44-build bash -euxo pipefail -c 'dnf -y upgrade zstd libzstd; zstd --version; echo x | zstd -qT1 - | zstd -dq >/dev/null'
           docker exec fedora44-build clang --version
           docker exec fedora44-build git config --global --add safe.directory /work
 

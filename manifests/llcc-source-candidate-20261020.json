@@ -29,7 +29,7 @@
     },
     {
       "path": "packaging/native/native.config",
-      "sha256": "945ec8cc36e144fbee4d25822dd143114fc076d7327a8b1897475855d8610655"
+      "sha256": "2e69986beff340ee371195f35a0930082309157d991e44f737241069ff6f25e3"
     },
     {
       "path": "packaging/native/prepare.sh",
